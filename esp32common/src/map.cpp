@@ -574,6 +574,11 @@ void map_render (uint16_t *buf, const map_view_t *v, bool fine_grid)
 // Background render
 
 static TaskHandle_t r_task = NULL;
+
+uint32_t map_stack_free (void)
+{
+    return r_task ? uxTaskGetStackHighWaterMark(r_task) : 0;
+}
 static volatile int r_state = 0;        // 0 idle, 1 running, 2 done
 static uint16_t *r_buf;
 static const uint16_t *r_shown;

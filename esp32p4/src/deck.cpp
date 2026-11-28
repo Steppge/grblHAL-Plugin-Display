@@ -5,9 +5,11 @@
 // Channels: the console UART (USB-C "UART", CH340, 921600 baud) and TCP in the home network after the
 // mutual HMAC login with the key from the pairing over USB. Answers go to the channel of the last line.
 //
-// Big-Deck only (1024x600): a vertical volume slider at the right edge.
-//   Deck -> PC: VOL <0..100>   while dragging (at most every 40 ms) and on release
-//   PC -> Deck: VOL <0..100>   moves the slider to the volume of the PC (not while a finger is on it)
+// Big-Deck only (1024x600): three PC buttons at the right edge (FW 43, before a volume slider), each
+// sent after holding it SYS_HOLD_MS, no answer (the app shows a 10 s countdown on its OSD, any input aborts it):
+//   Deck -> PC: SYS SLEEP | SYS RESTART | SYS OFF      (energy saving, restart, shut down without saving)
+//   PC -> Deck: VOL <0..100> shown in the square below the buttons (the volume itself is set with the knob),
+//               MUTE 1|0 the mute state (red mute symbol and frame, the value grey)
 //
 // Since FW 38: designs (THEME, page image IMG page 470x270 RGB565 little endian, shown 2x over the tile area),
 // dimming with a big clock (OPT, TIME) and the build effect. The boot image (IMG boot) is taken and thrown
@@ -32,7 +34,7 @@
 
 LV_FONT_DECLARE(font_clock_120)
 
-#define DECK_FW         "42"      // 41: TAPXY (PRESS with the tap position), 42: corner buttons (icon bit 1)
+#define DECK_FW         "43"      // 41: TAPXY (PRESS with the tap position), 42: corner buttons (icon bit 1), 43: SYS buttons
 #define DECK_W          1024
 #define DECK_H          600
 #define NET_PORT        5555
@@ -54,21 +56,11 @@ LV_FONT_DECLARE(font_clock_120)
 #define MAX_TILES       (MAX_COLS * MAX_ROWS)
 #define NAV_H           56
 #define GAP             10
-#define VOL_W           84      // volume slider at the right edge
+#define VOL_W           84      // PC buttons at the right edge (the volume slider until FW 42)
 #define GRID_W          (DECK_W - VOL_W)
-#define VOL_SEND_MS     40
-#define FADER_TRACK     8       // volume fader like on a mixing desk: dark slot, glowing level, scale marks,
-#define FADER_LEN       420     // silver saddle cap 46 x 64 (longer than wide) with ribs and a white index line
-#define FADER_W         46
-#define FADER_H         64
-#define FADER_TOP       0xD9DCE3    // silver saddle cap: base gradient ...
-#define FADER_BOT       0x7C818C
-#define FADER_RIDGE     0xE6E8ED    // raised ends: lit outer edge ...
-#define FADER_RIDGE2    0xA9ADB6    // ... towards the hollow
-#define FADER_HOLLOW    0x80848E    // hollow: in the shadow of the upper end ...
-#define FADER_SHINE     0xC6C9D0    // ... and its lit side
-#define FADER_RIB       0x3A3D46
-#define FADER_END       18          // height of each raised end
+#define SYS_N           3
+#define SYS_HOLD_MS     1000    // a PC button sends after being held this long
+#define SYS_GAP         14
 
 #define COL_BG      0x121216
 #define COL_TILE    0x2C303A
@@ -161,9 +153,32 @@ static int drag_target = -1;            // place under the finger, framed also w
 static lv_point_t down_pt;
 static lv_obj_t *drag_box;              // accent frame on the target place
 static uint32_t osd_until = 0;
-static lv_obj_t *vol_box, *vol_slider, *vol_lbl;
-static int vol_sent = -1;
-static uint32_t vol_at = 0;
+static lv_obj_t *vol_box;                                       // the column of the PC buttons
+static lv_obj_t *sys_btn[SYS_N], *sys_fill[SYS_N];
+static lv_obj_t *vol_sq, *vol_sym, *vol_val;                    // volume of the PC, square at the bottom
+static int vol_now = -1;
+static bool vol_muted = false;
+#define COL_VOL     0x2CF086    // frame of the volume square, red while muted
+
+static void vol_show (void)
+{
+    if(!vol_val)
+        return;
+    bool mute = vol_muted || vol_now == 0;
+    if(vol_now >= 0)
+        lv_label_set_text_fmt(vol_val, "%d", vol_now);
+    lv_label_set_text(vol_sym, mute ? LV_SYMBOL_MUTE : vol_now <= 50 ? LV_SYMBOL_VOLUME_MID : LV_SYMBOL_VOLUME_MAX);
+    lv_obj_set_style_text_color(vol_sym, lv_color_hex(mute ? COL_LONG : COL_DIM), 0);
+    lv_obj_set_style_text_color(vol_val, lv_color_hex(vol_muted ? COL_DIM : COL_TEXT), 0);
+    lv_obj_set_style_border_color(vol_sq, lv_color_hex(mute ? COL_LONG : COL_VOL), 0);
+}
+static lv_timer_t *sys_timer;
+static int sys_held = -1;                                       // button held now
+static uint32_t sys_since = 0;
+static bool sys_sent = false;
+static const char *const sys_cmd[SYS_N] = { "SLEEP", "RESTART", "OFF" };
+static const char *const sys_text[SYS_N] = { "Energie\nsparen", "Neu-\nstarten", "Herunter-\nfahren" };
+static const uint32_t sys_col[SYS_N] = { 0x5096FF, 0xF0A030, 0xEB5050 };
 static bool drawn_ok = false;
 
 // designs
@@ -349,6 +364,7 @@ static void clear_store (void)
 
 static void save_layout (void)
 {
+    trace("flash layout");
     File f = LittleFS.open(LAYOUT_FILE, "w");
     if(!f)
         return;
@@ -701,7 +717,8 @@ static void draw_wait (void)
     if(pc_ok())
         strcpy(buf, "Big-Deck\nconnected, waiting for the layout ...");
     else if(!net_key.length())
-        strcpy(buf, "Big-Deck\nnot paired yet: connect the USB-C \"UART\" to the PC\nand pair the deck in the PC-Deck app");
+        strcpy(buf, "Big-Deck\nNo connection to the PC-Deck app\nConnect the USB-C \"UART\" cable to the PC,\n"
+                    "or set up WLAN: PC-Deck app > WLAN > \"Verbinden & koppeln\"");
     else if(st == Wifi_Connected)
         snprintf(buf, sizeof(buf), "Big-Deck\nwaiting for the PC-Deck app\n%s  %s", wifi_cfg.ssid, wifi_ip());
     else if(*wifi_cfg.ssid)
@@ -737,6 +754,7 @@ static void wake_up (void)
     if(!dimmed)
         return;
     dimmed = false;
+    trace("wake");
     lv_obj_add_flag(clock_lbl, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(date_lbl, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(batt_lbl, LV_OBJ_FLAG_HIDDEN);
@@ -779,6 +797,7 @@ static void draw_clock (void)
 static void dim_down (void)
 {
     dimmed = true;
+    trace("dim");
     display_backlight(max(1, dim_bri * 100 / 255));
     bool clock = CLOCK && (opt_clock || !mode_on) && wifi_time_valid();     // the CNC screen always shows the clock
     lv_obj_set_style_bg_opa(wake_obj, clock ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
@@ -857,7 +876,7 @@ static void apply_opt (const char *line, bool save)
         char norm[48];
         snprintf(norm, sizeof(norm), "%d %d %d %d %d %d", b, sec, bd, c, wo, wa);
         if(prefs.getString("opt", "") != norm)
-            prefs.putString("opt", norm);
+            trace("flash opt"), prefs.putString("opt", norm);
     }
 }
 
@@ -972,73 +991,48 @@ static void tile_event (lv_event_t *e)
     }
 }
 
-// volume slider: VOL <0..100> to the app while dragging (at most every VOL_SEND_MS) and on release
-static void vol_event (lv_event_t *e)
+// PC buttons: while one is held its colour rises from below, after SYS_HOLD_MS "SYS <cmd>" goes to the app
+static void sys_show (int i, int pct)
 {
-    lv_event_code_t code = lv_event_get_code(e);
-    int v = lv_slider_get_value(vol_slider);
+    int h = lv_obj_get_height(sys_btn[i]);
+    lv_obj_set_height(sys_fill[i], h * pct / 100);
+    lv_obj_align(sys_fill[i], LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_update_flag(sys_fill[i], LV_OBJ_FLAG_HIDDEN, pct <= 0);
+}
 
-    // saddle cap seen from above: two raised ends with ribs, a round hollow between them lit from the top,
-    // the white index line across the lowest point of the hollow
-    if(code == LV_EVENT_DRAW_MAIN_END) {
-        const lv_area_t *k = &((lv_slider_t *)vol_slider)->right_knob_area;
-        lv_layer_t *layer = lv_event_get_layer(e);
-        int32_t cy = (k->y1 + k->y2) / 2;
-        lv_draw_rect_dsc_t d;
-
-        auto grad = [&](int32_t y1, int32_t y2, uint32_t c1, uint32_t c2, int r) {
-            lv_draw_rect_dsc_init(&d);
-            d.radius = r;
-            d.bg_grad.dir = LV_GRAD_DIR_VER;
-            d.bg_grad.stops_count = 2;
-            d.bg_grad.stops[0].color = lv_color_hex(c1);
-            d.bg_grad.stops[1].color = lv_color_hex(c2);
-            d.bg_grad.stops[0].opa = d.bg_grad.stops[1].opa = LV_OPA_COVER;
-            d.bg_grad.stops[0].frac = 0;
-            d.bg_grad.stops[1].frac = 255;
-            lv_area_t a = { k->x1 + 1, y1, k->x2 - 1, y2 };
-            lv_draw_rect(layer, &d, &a);
-        };
-        auto line = [&](int32_t y, uint32_t c, lv_opa_t opa, int inset) {
-            lv_draw_rect_dsc_init(&d);
-            d.bg_color = lv_color_hex(c);
-            d.bg_opa = opa;
-            lv_area_t a = { k->x1 + inset, y, k->x2 - inset, y };
-            lv_draw_rect(layer, &d, &a);
-        };
-
-        // raised ends: lit at the outer edge, falling off towards the hollow
-        grad(k->y1 + 1, k->y1 + FADER_END, FADER_RIDGE, FADER_RIDGE2, 5);
-        grad(k->y2 - FADER_END, k->y2 - 1, FADER_RIDGE2, FADER_RIDGE, 5);
-        // hollow: the upper side in the shadow of the upper end, the lower side catches the light
-        grad(k->y1 + FADER_END + 1, cy, FADER_HOLLOW, FADER_SHINE, 0);
-        grad(cy + 1, k->y2 - FADER_END - 1, FADER_SHINE, FADER_HOLLOW, 0);
-        // fine ribs across the ends, each with a light edge
-        for(int r = 0; r < 3; r++) {
-            int32_t y = k->y1 + 4 + r * 4;
-            line(y, FADER_RIB, LV_OPA_COVER, 4);
-            line(y + 1, 0xFFFFFF, 110, 4);
-            y = k->y2 - 5 - r * 4;
-            line(y, FADER_RIB, LV_OPA_COVER, 4);
-            line(y + 1, 0xFFFFFF, 110, 4);
-        }
-        // highlight on the top edge of the cap, index line in the hollow
-        line(k->y1 + 1, 0xFFFFFF, 120, 6);
-        line(cy - 2, FADER_RIB, 160, 1);        // white index line with a dark edge, visible on silver
-        line(cy - 1, 0xFFFFFF, LV_OPA_COVER, 1);
-        line(cy, 0xFFFFFF, LV_OPA_COVER, 1);
-        line(cy + 1, FADER_RIB, 160, 1);
+static void sys_tick (lv_timer_t *t)
+{
+    if(sys_held < 0) {
+        lv_timer_pause(sys_timer);
         return;
     }
+    uint32_t held = millis() - sys_since;
+    sys_show(sys_held, min(held * 100 / SYS_HOLD_MS, (uint32_t)100));
+    if(held >= SYS_HOLD_MS && !sys_sent) {
+        sys_sent = true;
+        if(pc_ok()) {
+            io->printf("SYS %s\n", sys_cmd[sys_held]);
+            beep(1, 60, 0);
+        }
+    }
+}
 
-    if(code != LV_EVENT_VALUE_CHANGED && code != LV_EVENT_RELEASED)
-        return;
-    lv_label_set_text_fmt(vol_lbl, "%d", v);
-    if(!pc_ok() || v == vol_sent || (code == LV_EVENT_VALUE_CHANGED && millis() - vol_at < VOL_SEND_MS))
-        return;
-    vol_sent = v;
-    vol_at = millis();
-    io->printf("VOL %d\n", v);
+static void sys_event (lv_event_t *e)
+{
+    int i = (int)(intptr_t)lv_event_get_user_data(e);
+    lv_event_code_t code = lv_event_get_code(e);
+
+    if(code == LV_EVENT_PRESSED) {
+        sys_held = i;
+        sys_since = millis();
+        sys_sent = false;
+        lv_timer_resume(sys_timer);
+    } else if(code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+        if(sys_held == i) {
+            sys_held = -1;
+            sys_show(i, 0);
+        }
+    }
 }
 
 static void nav_event (lv_event_t *e)
@@ -1193,6 +1187,7 @@ static void handle_wifi (char *arg)
         wifi_cfg.enabled = true;
         wifi_apply();
         net_key = key;
+        trace("flash key");
         prefs.putString("key", net_key);
         io->println("ACK");
     } else if(!strcmp(arg, "RESET")) {     // another PC: forget the pairing (the home network stays)
@@ -1209,6 +1204,14 @@ static void handle_wifi (char *arg)
 
 static void handle_line (char *line)
 {
+    // the command word, for live tiles also page and place
+    size_t w = strcspn(line, " ");
+    if(!strncmp(line, "UPD ", 4)) {
+        int up = -1, ui = -1;
+        sscanf(line + 4, "%d %d", &up, &ui);
+        trace("pc UPD %d %d", up, ui);
+    } else
+        trace("pc %.*s", (int)min(w, (size_t)12), line);
     last_pc = millis();
     pc_seen = true;
 
@@ -1247,8 +1250,8 @@ static void handle_line (char *line)
         t.label.trim();
         pending.push_back(t);
         io->println("ACK");
-    } else if(!strncmp(line, "ICON ", 5) || !strncmp(line, "ICONZ ", 6)) {
-        bool z = line[4] == 'Z';
+    } else if(!strncmp(line, "ICONZ ", 6)) {      // only packed icons (the app sends ICONZ to every deck fw >= 22)
+        bool z = true;
         int p, i, n;
         if(sscanf(line + (z ? 6 : 5), "%d %d %d", &p, &i, &n) != 3 || n <= 0 || n > ICON_BYTES || (z && n == ICON_BYTES) ||
             (!z && n != ICON_BYTES)) {
@@ -1263,6 +1266,7 @@ static void handle_line (char *line)
             io->println("ERR iconz");
             return;
         }
+        trace("flash icon %d %d", p, i);
         File f = LittleFS.open(icon_path(p, i), "w");
         if(!f) {
             io->println("ERR fs");
@@ -1398,18 +1402,18 @@ static void handle_line (char *line)
     } else if(!strncmp(line, "BRI ", 4)) {
         int b = constrain(atoi(line + 4), 5, 255);
         if(bri_normal() != b)                   // flash only for a new value
-            prefs.putUChar("bri", (uint8_t)b);
+            trace("flash bri"), prefs.putUChar("bri", (uint8_t)b);
         if(mode_on)
             display_backlight(b * 100 / 255);
         io->println("ACK");
     } else if(!strncmp(line, "VOL ", 4)) {
-        // volume from the PC (Big-Deck): moves the slider unless a finger is on it
-        int v = constrain(atoi(line + 4), 0, 100);
-        if(vol_slider && !lv_obj_has_state(vol_slider, LV_STATE_PRESSED)) {
-            lv_slider_set_value(vol_slider, v, LV_ANIM_OFF);
-            lv_label_set_text_fmt(vol_lbl, "%d", v);
-            vol_sent = v;
-        }
+        // volume from the PC: shown in the square below the PC buttons (no slider since FW 43)
+        vol_now = constrain(atoi(line + 4), 0, 100);
+        vol_show();
+        io->println("ACK");
+    } else if(!strncmp(line, "MUTE ", 5)) {
+        vol_muted = atoi(line + 5) != 0;
+        vol_show();
         io->println("ACK");
     } else if(!strncmp(line, "OSD ", 4)) {
         char *p = line + 4;
@@ -1433,7 +1437,7 @@ static void handle_line (char *line)
             return;
         }
         if(!img_discard)
-            img_file = LittleFS.open(PAGE_FILE ".tmp", "w");
+            trace("flash page image"), img_file = LittleFS.open(PAGE_FILE ".tmp", "w");
         io->println(img_discard || img_file ? "ACK" : "ERR fs");
     } else if(!strncmp(line, "DATA ", 5)) {
         // at most 4096 bytes; ACK after writing = flow control
@@ -1476,6 +1480,7 @@ static void handle_line (char *line)
             LittleFS.remove(THEME_FILE);
             theme = theme_t();
         } else {
+            trace("flash theme");
             File f = LittleFS.open(THEME_FILE, "w");
             if(f) {
                 f.println(line + 6);
@@ -1505,16 +1510,12 @@ static void handle_line (char *line)
         handle_wifi(line + 5);
     else if(!strcmp(line, "LOGO"))
         io->printf("LOGO %s %s 0\nACK\n", to_hex("grblHAL").c_str(), to_hex("Big-Deck").c_str());
-    else if(!strcmp(line, "FWINFO"))
-        io->printf("FWINFO " DECK_FW " bigdeck 0\nACK\n");     // updates of the display not through the app
-    else if(!strncmp(line, "FW", 2))
-        io->println("ERR fw");
     else if(!strcmp(line, "WSTAT")) {
         io->printf("WSTAT %d 0 0 0 %lu %d\n", WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0,
                    (unsigned long)(millis() / 1000), (int)esp_reset_reason());
         io->println("ACK");
     } else
-        // PING, NAME, CAL, TDIAG, LS: accepted, nothing to do
+        // PING, NAME, CAL: accepted, nothing to do
         io->println("ACK");
 }
 
@@ -1820,48 +1821,57 @@ void deck_ui (lv_obj_t *root, int y)
     button(nav, GAP, 4, 160, NAV_H - 10, LV_SYMBOL_LEFT, nav_event, (void *)(intptr_t)-1);
     button(nav, GRID_W - GAP - 160, 4, 160, NAV_H - 10, LV_SYMBOL_RIGHT, nav_event, (void *)(intptr_t)1);
 
-    // volume: vertical slider at the right edge, speaker symbol on top, value below
+    // PC buttons at the right edge: energy saving, restart, shut down, held SYS_HOLD_MS (sys_event)
     vol_box = plain(page_obj, GRID_W, 0, VOL_W, area_h, COL_BG, 0);
-    lv_obj_t *spk = text(vol_box, &lv_font_montserrat_18, COL_DIM, LV_SYMBOL_VOLUME_MAX);
-    lv_obj_align(spk, LV_ALIGN_TOP_MID, 0, 6);
-    int track_y = (area_h - FADER_LEN) / 2;
-    for(int m = 0; m <= 10; m++) {
-        int len = m % 5 ? 7 : 12, y = track_y + m * FADER_LEN / 10;
-        for(int side = 0; side < 2; side++) {
-            lv_obj_t *t = plain(vol_box, side ? VOL_W / 2 + 10 : VOL_W / 2 - 10 - len, y - 1, len, 2, m % 5 ? 0x4A4E58 : 0x7A7F8C, 1);
-            lv_obj_remove_flag(t, LV_OBJ_FLAG_CLICKABLE);
-        }
+    int bw = VOL_W - 12, bh = (area_h - bw - (SYS_N + 2) * SYS_GAP) / SYS_N;     // the volume square below
+    for(int i = 0; i < SYS_N; i++) {
+        lv_obj_t *b = plain(vol_box, (VOL_W - bw) / 2, SYS_GAP + i * (bh + SYS_GAP), bw, bh, COL_TILE, 14);
+        lv_obj_set_style_border_width(b, 2, 0);
+        lv_obj_set_style_border_color(b, lv_color_hex(sys_col[i]), 0);
+        lv_obj_set_style_border_opa(b, 150, 0);
+        lv_obj_set_style_clip_corner(b, true, 0);
+        lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(b, sys_event, LV_EVENT_ALL, (void *)(intptr_t)i);
+        sys_btn[i] = b;
+        sys_fill[i] = plain(b, 0, 0, bw, 0, sys_col[i], 0);
+        lv_obj_set_style_bg_opa(sys_fill[i], 150, 0);
+        lv_obj_remove_flag(sys_fill[i], LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_flag(sys_fill[i], LV_OBJ_FLAG_HIDDEN);
+
+        lv_obj_t *sym;
+        if(i == 0) {        // a crescent moon: thick open arc
+            sym = lv_arc_create(b);
+            lv_obj_remove_style(sym, NULL, LV_PART_KNOB);
+            lv_obj_remove_flag(sym, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_set_size(sym, 34, 34);
+            lv_arc_set_bg_angles(sym, 0, 0);
+            lv_arc_set_rotation(sym, 0);
+            lv_arc_set_angles(sym, 100, 350);
+            lv_obj_set_style_arc_width(sym, 0, LV_PART_MAIN);
+            lv_obj_set_style_arc_width(sym, 8, LV_PART_INDICATOR);
+            lv_obj_set_style_arc_rounded(sym, true, LV_PART_INDICATOR);
+            lv_obj_set_style_arc_color(sym, lv_color_hex(sys_col[i]), LV_PART_INDICATOR);
+        } else
+            sym = text(b, &lv_font_montserrat_32, sys_col[i], i == 1 ? LV_SYMBOL_REFRESH : LV_SYMBOL_POWER);
+        lv_obj_align(sym, LV_ALIGN_CENTER, 0, -24);
+        lv_obj_t *l = text(b, &lv_font_montserrat_14, COL_TEXT, sys_text[i]);
+        lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_align(l, LV_ALIGN_CENTER, 0, 26);
     }
-    vol_slider = lv_slider_create(vol_box);
-    // like a mixing desk fader: long narrow track, accent colour from below, cap with a finger hollow (vol_event)
-    lv_obj_set_size(vol_slider, FADER_TRACK, FADER_LEN);    // higher than wide: vertical
-    lv_obj_align(vol_slider, LV_ALIGN_CENTER, 0, 0);
-    lv_slider_set_range(vol_slider, 0, 100);
-    lv_obj_set_style_radius(vol_slider, FADER_TRACK / 2, LV_PART_MAIN);
-    lv_obj_set_style_radius(vol_slider, FADER_TRACK / 2, LV_PART_INDICATOR);
-    lv_obj_set_style_bg_color(vol_slider, lv_color_hex(0x07080B), LV_PART_MAIN);     // the slot
-    lv_obj_set_style_bg_opa(vol_slider, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_border_width(vol_slider, 1, LV_PART_MAIN);
-    lv_obj_set_style_border_color(vol_slider, lv_color_hex(0x3A3E48), LV_PART_MAIN);
-    lv_obj_set_style_bg_color(vol_slider, lv_color_hex(COL_ACCENT), LV_PART_INDICATOR);  // glowing level
-    lv_obj_set_style_shadow_color(vol_slider, lv_color_hex(COL_ACCENT), LV_PART_INDICATOR);
-    lv_obj_set_style_shadow_width(vol_slider, 12, LV_PART_INDICATOR);
-    lv_obj_set_style_shadow_opa(vol_slider, 160, LV_PART_INDICATOR);
-    lv_obj_set_style_bg_color(vol_slider, lv_color_hex(FADER_TOP), LV_PART_KNOB);        // silver saddle cap
-    lv_obj_set_style_bg_grad_color(vol_slider, lv_color_hex(FADER_BOT), LV_PART_KNOB);
-    lv_obj_set_style_bg_grad_dir(vol_slider, LV_GRAD_DIR_VER, LV_PART_KNOB);
-    lv_obj_set_style_border_width(vol_slider, 1, LV_PART_KNOB);
-    lv_obj_set_style_border_color(vol_slider, lv_color_hex(0x4A4E58), LV_PART_KNOB);
-    lv_obj_set_style_radius(vol_slider, 6, LV_PART_KNOB);
-    lv_obj_set_style_pad_hor(vol_slider, (FADER_W - FADER_TRACK) / 2, LV_PART_KNOB);    // 46 px wide
-    lv_obj_set_style_pad_ver(vol_slider, (FADER_H - FADER_TRACK) / 2, LV_PART_KNOB);    // 64 px high
-    lv_obj_set_style_shadow_width(vol_slider, 14, LV_PART_KNOB);
-    lv_obj_set_style_shadow_offset_y(vol_slider, 4, LV_PART_KNOB);
-    lv_obj_set_style_shadow_opa(vol_slider, 180, LV_PART_KNOB);
-    lv_obj_set_ext_click_area(vol_slider, 24);
-    lv_obj_add_event_cb(vol_slider, vol_event, LV_EVENT_ALL, NULL);
-    vol_lbl = text(vol_box, &lv_font_montserrat_16, COL_DIM, "");
-    lv_obj_align(vol_lbl, LV_ALIGN_BOTTOM_MID, 0, -6);
+    // volume square at the bottom: symbol and value from VOL, display only
+    lv_obj_t *vb = plain(vol_box, (VOL_W - bw) / 2, area_h - SYS_GAP - bw, bw, bw, COL_TILE, 14);
+    lv_obj_remove_flag(vb, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_border_width(vb, 2, 0);
+    lv_obj_set_style_border_color(vb, lv_color_hex(COL_VOL), 0);
+    lv_obj_set_style_border_opa(vb, 150, 0);
+    vol_sq = vb;
+    vol_sym = text(vb, &lv_font_montserrat_24, COL_DIM, LV_SYMBOL_VOLUME_MAX);
+    lv_obj_align(vol_sym, LV_ALIGN_CENTER, 0, -14);
+    vol_val = text(vb, &lv_font_montserrat_18, COL_TEXT, "--");
+    lv_obj_align(vol_val, LV_ALIGN_CENTER, 0, 16);
+
+    sys_timer = lv_timer_create(sys_tick, 30, NULL);
+    lv_timer_pause(sys_timer);
     nav_title = text(nav, &lv_font_montserrat_24, COL_DIM, "");
     lv_obj_center(nav_title);
 
@@ -1945,6 +1955,7 @@ uint8_t deck_cnc_dim (void)
 void deck_set_cnc_dim (uint8_t minutes)
 {
     cnc_dim_min = minutes;
+    trace("flash cncdim");
     prefs.putUChar("cncdim", minutes);
     lv_display_trigger_activity(NULL);
 }

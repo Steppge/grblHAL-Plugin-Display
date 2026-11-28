@@ -9,6 +9,7 @@ No other program may have the port open (the PC-Deck app: quit it first). The di
 DTR and RTS stay off. Needs pyserial.
 """
 
+import os
 import sys
 import time
 import zlib
@@ -25,7 +26,7 @@ def main():
 
     ser = serial.Serial()
     ser.port = port
-    ser.baudrate = 921600
+    ser.baudrate = int(os.environ.get("CONSOLE_BAUD", "460800"))     # as CONSOLE_BAUD in display_config.h
     ser.timeout = 5
     ser.dtr = False
     ser.rts = False

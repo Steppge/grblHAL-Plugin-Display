@@ -18,6 +18,8 @@
 #include "display.h"
 #include <esp_system.h>
 #include <esp_attr.h>
+#include <stdarg.h>
+#include <soc/mipi_dsi_bridge_struct.h>
 #include "pins.h"
 
 #define LANE_MBPS       1000
@@ -43,6 +45,66 @@ static __NOINIT_ATTR struct {
     uint32_t magic, boots, underruns, resyncs;
 } kept;
 static const char *reset_why = "";
+
+#define TRACE_MAGIC 0x54524331u
+#define TRACE_N     32
+#define TRACE_LEN   28
+struct trace_t {
+    uint32_t magic, pos, beat[3];
+    uint8_t step[3];
+    struct { uint32_t ms; uint16_t count; char text[TRACE_LEN]; } e[TRACE_N];
+};
+// in LP RAM, which the HP cores reach without their cache: after a hang the last entries were partly lost
+// in the cache when the trace was in the cached internal RAM (2026-11-28)
+static RTC_NOINIT_ATTR trace_t tr;
+static trace_t *tr_last = NULL;         // copy of the trace from before an unexpected start
+static portMUX_TYPE tr_lock = portMUX_INITIALIZER_UNLOCKED;
+static bool tr_on = false;
+
+void trace (const char *fmt, ...)
+{
+    char b[TRACE_LEN];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(b, sizeof(b), fmt, ap);
+    va_end(ap);
+    if(!tr_on)
+        return;
+    uint32_t now = millis();
+    portENTER_CRITICAL_SAFE(&tr_lock);
+    uint32_t last = (tr.pos + TRACE_N - 1) % TRACE_N;
+    if(tr.e[last].count && !strcmp(tr.e[last].text, b)) {
+        tr.e[last].ms = now;
+        if(tr.e[last].count < 65535)
+            tr.e[last].count++;
+    } else {
+        tr.e[tr.pos].ms = now;
+        tr.e[tr.pos].count = 1;
+        memcpy(tr.e[tr.pos].text, b, sizeof(b));
+        tr.pos = (tr.pos + 1) % TRACE_N;
+    }
+    portEXIT_CRITICAL_SAFE(&tr_lock);
+}
+
+// names of the steps of trace_step(): loop() (main.cpp), usb_link task (usb_link.cpp), LVGL flush (here)
+static const char *const step_names[3][12] = {
+    { "-", "link_poll", "deck_poll", "display_poll", "battery_poll", "wifi_poll", "wifi_time_poll", "usb/wifi machine",
+      "ui_update", "lv_timer_handler", "delay" },
+    { "-", "net_update", "link rx", "link tx", "gamepad PW", "gamepad to D1", "gamepad udp", "D1 read", "delay" },
+    { "-", "flush start", "flush queued", "flush done" },
+};
+
+void IRAM_ATTR trace_step (int which, uint8_t step)
+{
+    if(which >= 0 && which < 3)
+        tr.step[which] = step;
+}
+
+void trace_beat (int which)
+{
+    if(which >= 0 && which < 3)
+        tr.beat[which] = millis();
+}
 
 // esp_rom_printf, which the IDF uses in interrupts, goes through here: watch for the underrun message
 // "E lcd.dsi: can't fetch data from external memory fast enough, underrun happens" (esp_lcd, mipi_dsi DPI
@@ -87,6 +149,7 @@ static const struct {
 // The strip has been copied into the frame buffer: LVGL may draw into it again
 static bool IRAM_ATTR trans_done (esp_lcd_panel_handle_t p, esp_lcd_dpi_panel_event_data_t *e, void *ctx)
 {
+    tr.step[2] = 3;
     lv_display_flush_ready((lv_display_t *)ctx);
 
     return false;
@@ -99,8 +162,18 @@ static bool strip_psram = false;
 static void flush (lv_display_t *disp, const lv_area_t *a, uint8_t *px)
 {
     flushed_px += (uint32_t)lv_area_get_width(a) * lv_area_get_height(a);
+    tr.beat[2] = millis();
+    tr.step[2] = 1;
+    static uint32_t frame_px = 0;       // pixels of this refresh: big redraws go into the trace
+    frame_px += (uint32_t)lv_area_get_width(a) * lv_area_get_height(a);
+    if(lv_display_flush_is_last(disp)) {
+        if(frame_px > LCD_W * LCD_H / 4)
+            trace("redraw %u kpx", (unsigned)(frame_px / 1000));
+        frame_px = 0;
+    }
     if(panel == NULL || esp_lcd_panel_draw_bitmap(panel, a->x1, a->y1, a->x2 + 1, a->y2 + 1, px) != ESP_OK)
         lv_display_flush_ready(disp);
+    tr.step[2] = tr.step[2] == 1 ? 2 : tr.step[2];
 }
 
 // panel reset, DSI bus and the init commands of the panel controller
@@ -147,6 +220,13 @@ static esp_err_t dpi_start (const uint8_t *keep)
     }
     if(e == ESP_OK)
         e = esp_lcd_panel_init(panel);
+    if(e == ESP_OK) {
+        // The bridge reports an underrun only from line 413 of the frame on (fifo_underrun_discard_vcnt, reset
+        // value 413 of the 645 lines with the porches): one in the upper part left the picture shifted with no
+        // message and so no resync (seen 2026-11-28, a resync by hand put it straight). All lines from now on.
+        MIPI_DSI_BRIDGE.dpi_misc_config.fifo_underrun_discard_vcnt = 0;
+        MIPI_DSI_BRIDGE.dpi_config_update.dpi_config_update = 1;
+    }
     if(e == ESP_OK) {
         esp_lcd_dpi_panel_event_callbacks_t cbs = {};
         cbs.on_color_trans_done = trans_done;
@@ -207,6 +287,7 @@ void display_poll (void)
         return;
     underrun = false;
     kept.underruns++;
+    trace("underrun");
     if(millis() - last < RESYNC_GAP_MS)
         return;
     last = millis();
@@ -246,8 +327,42 @@ void display_boot_info (void)
     }
     kept.boots++;
     reset_why = reset_text(r);
+
+    // the trace of the run before: kept after an unexpected start, then a new one
+    if(tr.magic == TRACE_MAGIC && r != ESP_RST_POWERON && r != ESP_RST_BROWNOUT && r != ESP_RST_SW &&
+       (tr_last = (trace_t *)malloc(sizeof(trace_t))) != NULL)
+        memcpy(tr_last, &tr, sizeof(trace_t));
+    memset(&tr, 0, sizeof(tr));
+    tr.magic = TRACE_MAGIC;
+    tr_on = true;
+    trace("start %s", reset_why);
     Serial.printf("start: %s, start %u since power-on, %u underruns and %u resyncs before\n", reset_why,
                   (unsigned)kept.boots, (unsigned)kept.underruns, (unsigned)kept.resyncs);
+}
+
+static void trace_print (const trace_t *t)
+{
+    Serial.printf("last round of loop() at %lu ms, usb task %lu ms, LVGL flush %lu ms\n",
+                  (unsigned long)t->beat[0], (unsigned long)t->beat[1], (unsigned long)t->beat[2]);
+    auto name = [](int w, uint8_t s) { return s < 12 && step_names[w][s] ? step_names[w][s] : "?"; };
+    Serial.printf("  steps then: loop() in %s, usb task in %s, LVGL %s\n", name(0, t->step[0]),
+                  name(1, t->step[1]), name(2, t->step[2]));
+    for(int k = 0; k < TRACE_N; k++) {
+        auto &e = t->e[(t->pos + k) % TRACE_N];
+        if(e.count)
+            Serial.printf("  %9lu ms  %.*s%s\n", (unsigned long)e.ms, TRACE_LEN, e.text,
+                          e.count > 1 ? (String(" (x") + e.count + ")").c_str() : "");
+    }
+}
+
+void trace_report (void)
+{
+    static trace_t copy;
+    portENTER_CRITICAL_SAFE(&tr_lock);
+    memcpy(&copy, &tr, sizeof(copy));
+    portEXIT_CRITICAL_SAFE(&tr_lock);
+    Serial.printf("trace now (up %lu ms, %u underruns): ", (unsigned long)millis(), (unsigned)kept.underruns);
+    trace_print(&copy);
 }
 
 void display_report (void)
@@ -268,6 +383,11 @@ void display_report (void)
                   "pixel clock %u MHz, strips of %u lines in %s\n",
                   (unsigned)kept.underruns, (unsigned)kept.resyncs, (unsigned long)rate, LCD_W * LCD_H, DPI_MHZ,
                   (unsigned)strip_lines, strip_psram ? "PSRAM" : "internal RAM");
+
+    if(tr_last) {
+        Serial.printf("before the last start (%s): ", reset_why);
+        trace_print(tr_last);
+    }
 }
 
 // brighter by more than 10 %: in BL_FADE_MS by the LEDC hardware instead of one step (waking from the
@@ -279,6 +399,7 @@ void display_backlight (uint8_t pct)
     uint32_t from = (uint32_t)backlight * 255 / 100;
     backlight = min<uint8_t>(pct, 100);
     uint32_t to = (uint32_t)backlight * 255 / 100;
+    trace("backlight %u", (unsigned)backlight);
     if(to > from + 25 && ledcFade(PIN_LCD_BL, from, to, BL_FADE_MS))
         return;
     ledcWrite(PIN_LCD_BL, to);

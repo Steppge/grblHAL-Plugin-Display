@@ -45,5 +45,6 @@ struct map_area_t {
 bool map_render_start (uint16_t *buf, const uint16_t *shown, const map_view_t *v, bool fine_grid, int tag);
 int map_render_done (map_view_t *v, map_area_t *changed_area);
 bool map_render_busy (void);
+uint32_t map_stack_free (void);         // smallest free stack of the render task so far (bytes, 0 = not started)
 void map_render_wait (void);            // before a render buffer is freed
 bool map_to_px (const map_view_t *v, float mx, float my, int *px, int *py);

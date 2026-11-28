@@ -118,3 +118,14 @@
 #ifndef BATT_RUN_MIN
 #define BATT_RUN_MIN    488
 #endif
+
+// Maximum WiFi transmit power in 0.25 dBm, 0 = the default (20 dBm, 100 mW). 76 = 19 dBm, about 80 mW (2026-11-28)
+#ifndef WIFI_TX_QDBM
+#define WIFI_TX_QDBM    76
+#endif
+
+// Console UART (USB-C "UART", CH340, COM port of the PC-Deck app and the console tools). The PC-Deck app
+// (bigdeck_baud), tools/shot.py and tools/gp_update.py (CONSOLE_BAUD) must use the same speed.
+#ifndef CONSOLE_BAUD
+#define CONSOLE_BAUD    921600
+#endif

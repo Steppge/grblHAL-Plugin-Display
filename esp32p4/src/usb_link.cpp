@@ -21,6 +21,7 @@
 #include "wlan.h"
 #include "usb_link.h"
 #include "deck.h"
+#include "display.h"
 
 #define BRIDGE_LINK_PORT    5000    // TCP
 #define BRIDGE_GAMEPAD_PORT 5001    // UDP
@@ -124,6 +125,12 @@ static bool net_update (bool wanted)
 }
 
 static volatile bool gp_hold = false, gp_held = false;
+static TaskHandle_t usb_task_handle = NULL;
+
+uint32_t usb_link_stack_free (void)
+{
+    return usb_task_handle ? uxTaskGetStackHighWaterMark(usb_task_handle) : 0;
+}
 bool gp_log = false;
 
 void usb_link_gamepad_hold (bool on)
@@ -143,6 +150,8 @@ static void usb_task (void *arg)
 
     for(;;) {
         gp_held = gp_hold;              // held: this round does not touch the D1 UART
+        trace_beat(1);
+        trace_step(1, 1);
         bool moved = false;             // any data this round: then the next round comes after 1 ms
         bool usb = tud_mounted() && tud_cdc_n_connected(CH_LINK);
         bool wifi = !usb && wifi_machine();     // nothing over WiFi while the cable is in
@@ -166,6 +175,7 @@ static void usb_task (void *arg)
             udp_open = wifi;
         }
 
+        trace_step(1, 2);
         // controller -> display, read only with room: otherwise USB or TCP holds the data back
         if(xStreamBufferSpacesAvailable(rx_buf) >= sizeof(buf)) {
             if(usb)
@@ -180,6 +190,7 @@ static void usb_task (void *arg)
             }
         }
 
+        trace_step(1, 3);
         // display -> controller, dropped while there is no path
         n = usb ? min(sizeof(buf), (size_t)tud_cdc_n_write_available(CH_LINK)) : sizeof(buf);
         if(n && (n = xStreamBufferReceive(tx_buf, buf, n, 0)) > 0) {
@@ -192,6 +203,7 @@ static void usb_task (void *arg)
         }
 
 #if GAMEPAD && BIGDECK
+        trace_step(1, 4);
         // gamepad receiver radio: off while the PC-Deck mode is shown (receiver sketch 1.9, $PW), said
         // again every 2 s (a receiver that restarted). Leading \n: ends a line of the controller cut short.
         static uint32_t pw_last = 0;
@@ -209,6 +221,7 @@ static void usb_task (void *arg)
         }
 #endif
 
+        trace_step(1, 5);
         // gamepad: controller -> D1 Mini
         if((n = tud_cdc_n_read(CH_GAMEPAD, buf, sizeof(buf))) > 0 && GAMEPAD && !gp_held) {
             gp_uart.write(buf, n);
@@ -224,6 +237,7 @@ static void usb_task (void *arg)
             moved = true;
         }
 
+        trace_step(1, 7);
         // gamepad: D1 Mini -> controller, over WiFi one datagram per line
         int avail = GAMEPAD && !gp_held ? gp_uart.available() : 0;
         if(avail > 0) {
@@ -276,6 +290,7 @@ static void usb_task (void *arg)
         // 1 ms while data flows, then 2 and up to IDLE_MAX_MS: fewer socket calls while nothing happens,
         // a new line waits at most IDLE_MAX_MS (status comes every 100 ms, the gamepad every 50 ms)
         idle = moved ? 1 : min(idle * 2, (uint32_t)IDLE_MAX_MS);
+        trace_step(1, 8);
         vTaskDelay(pdMS_TO_TICKS(idle) ? pdMS_TO_TICKS(idle) : 1);
     }
 }
@@ -294,7 +309,7 @@ void usb_link_begin (void)
     tinyusb_enable_interface(USB_INTERFACE_CDC2, TUD_CDC_DESC_LEN, cdc1_descriptor);
     USB.productName("grblHAL display");
     USB.begin();
-    xTaskCreatePinnedToCore(usb_task, "usb_link", 4096, NULL, 5, NULL, 0);
+    xTaskCreatePinnedToCore(usb_task, "usb_link", 4096, NULL, 5, &usb_task_handle, 0);
 
     link_use(&usb_stream);
 }

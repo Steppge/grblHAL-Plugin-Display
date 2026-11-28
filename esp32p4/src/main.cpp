@@ -5,6 +5,7 @@
 
 #include <Arduino.h>
 #include <lvgl.h>
+#include <WiFi.h>
 #include "display.h"
 #include "touch.h"
 #include "beep.h"
@@ -15,6 +16,7 @@
 #include "sd_update.h"
 #include "deck.h"
 #include "battery.h"
+#include "map.h"
 
 #define UI_MS   100     // ui_update() interval
 
@@ -111,6 +113,10 @@ static void console (char *line)
             shot();
             return;
         }
+        else if(!strcmp(line, "trace")) {
+            trace_report();
+            return;
+        }
         else if(!strcmp(line, "gplog")) {
             gp_log = !strcmp(arg, "on");
             Serial.printf("gamepad log %s\n", gp_log ? "on" : "off");
@@ -127,7 +133,7 @@ static void console (char *line)
             return;
         }
         else if(strcmp(line, "status")) {
-            Serial.println("commands: ssid <network>, pass <password>, ota <password>, name <name>, web 0|1|2, wifi on|off, batt [volts], battlog on|off|dump, mode pc|cnc, scan, shot, resync, gplog on|off, gpupdate, status");
+            Serial.println("commands: ssid <network>, pass <password>, ota <password>, name <name>, web 0|1|2, wifi on|off, batt [volts], battlog on|off|dump, mode pc|cnc, scan, shot, resync, trace, gplog on|off, gpupdate, status");
             return;
         }
 
@@ -138,6 +144,18 @@ static void console (char *line)
         Serial.printf("WiFi %s, network '%s', password %s, OTA password %s, name %s.local, web %u, state %d, IP %s\n",
                       wifi_cfg.enabled ? "on" : "off", wifi_cfg.ssid, *wifi_cfg.pass ? "set" : "empty",
                       *wifi_cfg.ota ? "set" : "empty", wifi_host(), wifi_web_mode(), (int)wifi_state(), wifi_ip());
+        Serial.printf("CPU %u MHz\n", (unsigned)getCpuFrequencyMhz());
+        // the least free stack and memory since the start
+        Serial.printf("stack free at least: loop %u, usb_link %u, map %u bytes; memory free at least: internal %u (largest block %u), PSRAM %u bytes\n",
+                      (unsigned)uxTaskGetStackHighWaterMark(NULL), (unsigned)usb_link_stack_free(), (unsigned)map_stack_free(),
+                      (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+                      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                      (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM));
+        Serial.printf("memory free now: internal %u, PSRAM %u bytes (largest block %u)\n",
+                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+        if(WiFi.getMode() != WIFI_OFF)
+            Serial.printf("WiFi transmit power %.2f dBm\n", WiFi.getTxPower() / 4.0f);
         usb_link_report();
         display_report();
     }
@@ -146,7 +164,7 @@ static void console (char *line)
 void setup (void)
 {
     Serial.setRxBufferSize(16384);  // a whole PC-Deck icon (8 KB) and the commands around it
-    Serial.begin(921600);           // the speed of the PC-Deck app, also for the console
+    Serial.begin(CONSOLE_BAUD);     // display_config.h: the speed of the PC-Deck app, also for the console
     // the receive interrupt by default only comes at 120 of the 128 FIFO bytes: 8 bytes = 87 us at 921600 baud,
     // too little room against other interrupts, PC-Deck blocks of 4 KB lost bytes. 32 leaves 1 ms.
     Serial.setRxFIFOFull(32);
@@ -182,16 +200,24 @@ void setup (void)
 
 void loop (void)
 {
+    trace_beat(0);
     static uint32_t last_ui = 0;
 
+    trace_step(0, 1);
     link_poll();
+    trace_step(0, 2);
     deck_poll();                    // also reads the console
+    trace_step(0, 3);
     display_poll();                 // video output: resync after an underrun
+    trace_step(0, 4);
     battery_poll();
 
     // firmware updates only while the machine is idle, in alarm or not connected
+    trace_step(0, 5);
     wifi_poll(!mc.online || mc.state == STATE_IDLE || (mc.state & (STATE_ALARM | STATE_ESTOP)));
+    trace_step(0, 6);
     wifi_time_poll();
+    trace_step(0, 7);
 
     // the machine network only without the USB cable (the bridge has its access point off meanwhile);
     // at start the bridge gets 3 s to open the USB channel
@@ -200,7 +226,11 @@ void loop (void)
         usb_seen = millis();
     wifi_machine_allowed(millis() - usb_seen > 300);
 
-    static int last_wifi = -1;      // for the link log: WiFi state changes
+    static int last_wifi = -1, traced_wifi = -1;    // for the link log: WiFi state changes
+    if((int)wifi_state() != traced_wifi) {
+        traced_wifi = (int)wifi_state();
+        trace("wifi %d", traced_wifi);
+    }
     if(link_log && (int)wifi_state() != last_wifi) {
         last_wifi = (int)wifi_state();
         Serial.printf("[%lu] wifi state %d, IP %s\n",(unsigned long)millis(), last_wifi, wifi_ip());
@@ -212,9 +242,12 @@ void loop (void)
     if(mc.status_count != last_count || millis() - last_ui >= UI_MS) {
         last_count = mc.status_count;
         last_ui = millis();
+        trace_step(0, 8);
         ui_update();
     }
 
+    trace_step(0, 9);
     lv_timer_handler();
+    trace_step(0, 10);
     delay(2);
 }

@@ -10,6 +10,12 @@
 #include "wlan.h"
 #include "pins.h"
 #include "link.h"
+
+// Maximum WiFi transmit power in 0.25 dBm (WiFi.setTxPower), 0 = the default of the radio (20 dBm);
+// set in display_config.h
+#ifndef WIFI_TX_QDBM
+#define WIFI_TX_QDBM    0
+#endif
 #include "web.h"
 
 wifi_cfg_t wifi_cfg = {};
@@ -370,6 +376,8 @@ static void start (void)
 
 static void begin_now (void)
 {
+    if(WIFI_TX_QDBM)
+        WiFi.setTxPower((wifi_power_t)WIFI_TX_QDBM);     // after WiFi.mode(), before connecting
     begin_pending = false;
     connecting_since = millis();
     WiFi.setHostname(host);

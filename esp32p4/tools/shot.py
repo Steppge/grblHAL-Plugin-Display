@@ -2,10 +2,11 @@
 
     python shot.py COM9 main.png
 
-Sends "shot" to the display, which answers with the screen as raw RGB565 (about 14 s at 921600 baud).
+Sends "shot" to the display, which answers with the screen as raw RGB565 (about 28 s at 460800 baud, 14 s at 921600).
 Needs pyserial and Pillow. The display does not reset: DTR and RTS stay off.
 """
 
+import os
 import sys
 import time
 
@@ -20,7 +21,7 @@ def main():
 
     ser = serial.Serial()
     ser.port = port
-    ser.baudrate = 921600
+    ser.baudrate = int(os.environ.get("CONSOLE_BAUD", "460800"))     # as CONSOLE_BAUD in display_config.h
     ser.timeout = 30
     ser.dtr = False
     ser.rts = False
