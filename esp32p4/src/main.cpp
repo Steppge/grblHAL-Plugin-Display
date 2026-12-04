@@ -156,6 +156,8 @@ static void console (char *line)
                       (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
         if(WiFi.getMode() != WIFI_OFF)
             Serial.printf("WiFi transmit power %.2f dBm\n", WiFi.getTxPower() / 4.0f);
+        if(deck_mode())
+            Serial.printf("deck WiFi: %s\n", wifi_deck_net_on() ? "on" : "off (app on USB)");
         usb_link_report();
         display_report();
     }

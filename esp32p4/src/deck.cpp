@@ -34,7 +34,8 @@
 
 LV_FONT_DECLARE(font_clock_120)
 
-#define DECK_FW         "43"      // 41: TAPXY (PRESS with the tap position), 42: corner buttons (icon bit 1), 43: SYS buttons
+#define DECK_FW         "44"      // 41: TAPXY (PRESS with the tap position), 42: corner buttons (icon bit 1), 43: SYS buttons,
+                                  // 44: home network only without the app on USB
 #define DECK_W          1024
 #define DECK_H          600
 #define NET_PORT        5555
@@ -42,6 +43,9 @@ LV_FONT_DECLARE(font_clock_120)
 #define PC_TIMEOUT_MS   5000    // no line from the app for this long: not connected (USB)
 #define NET_TIMEOUT_MS 12000    // the same over WiFi
 #define USB_DATA_MS     3000    // the app sends a PING every second over USB
+#define NET_OFF_MS      5000    // the app this long on USB: home network off
+#define NET_ON_MS      15000    // nothing on USB for this long: home network on (the app may come over WiFi)
+#define PAIR_NET_MS   120000    // after WIFI SET the home network stays on this long (the app checks it)
 #define LONG_MS          600    // long tap: yellow frame, LONG on release
 #define DELETE_MS       1500    // red frame and the question "Delete tile?"
 #define KNOB_LONG_MS    1500
@@ -122,6 +126,7 @@ static Stream *in = &Serial;
 static bool from_net = false, via_net = false;
 static uint32_t last_pc = 0, last_serial = 0;
 static bool pc_seen = false;
+static uint32_t pair_until = 0;         // WIFI SET: home network on until then, also with USB
 
 // network
 static WiFiServer net_server(NET_PORT);
@@ -1185,6 +1190,9 @@ static void handle_wifi (char *arg)
         if(!keep)
             strlcpy(wifi_cfg.pass, strcmp(pass, "-") ? from_hex(pass).c_str() : "", sizeof(wifi_cfg.pass));
         wifi_cfg.enabled = true;
+        pair_until = millis() + PAIR_NET_MS;
+        if(!pair_until)
+            pair_until = 1;
         wifi_apply();
         net_key = key;
         trace("flash key");
@@ -1690,9 +1698,38 @@ void deck_begin (void (*console)(char *line))
                   net_key.length() ? "paired" : "not paired", g_cols, g_rows, g_pages);
 }
 
+// home network only without the app on USB (2026-11-29): off after NET_OFF_MS of USB lines, on again after
+// NET_ON_MS without one; kept on for PAIR_NET_MS after WIFI SET
+static void usb_net_poll (void)
+{
+    static bool usb_was = false;
+    static uint32_t usb_since = 0;
+    uint32_t now = millis();
+    bool usb = last_serial && now - last_serial < USB_DATA_MS;
+    if(usb && !usb_was)
+        usb_since = now;
+    usb_was = usb;
+
+    bool on = wifi_deck_net_on();
+    if(pair_until && (int32_t)(now - pair_until) < 0)
+        on = true;
+    else {
+        pair_until = 0;
+        if(on && usb && now - usb_since >= NET_OFF_MS)
+            on = false;
+        else if(!on && now - last_serial >= NET_ON_MS)
+            on = true;
+    }
+    if(on != wifi_deck_net_on())
+        trace("deck wifi %s", on ? "on" : "off");
+    wifi_deck_net(on);
+}
+
 void deck_poll (void)
 {
     serial_poll();
+    if(BIGDECK)
+        usb_net_poll();
     net_poll();
     encoder_poll();
 

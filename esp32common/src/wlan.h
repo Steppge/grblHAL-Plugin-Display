@@ -51,6 +51,8 @@ bool wifi_time_valid (void);                // localtime() is set (time zone Ger
 // Firmware update: the network in wifi_cfg until switched off again
 void wifi_update_mode (bool on);
 void wifi_deck_mode (bool on);          // PC-Deck mode: home network only, never the machine network
+void wifi_deck_net (bool on);           // PC-Deck mode: home network on/off (off while the app is on USB)
+bool wifi_deck_net_on (void);
 bool wifi_update_mode_on (void);
 uint8_t wifi_web_mode (void);               // web interface: 0 off, 1 view, 2 control (web.h)
 void wifi_set_web_mode (uint8_t mode);      // stored

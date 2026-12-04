@@ -309,7 +309,7 @@ void usb_link_begin (void)
     tinyusb_enable_interface(USB_INTERFACE_CDC2, TUD_CDC_DESC_LEN, cdc1_descriptor);
     USB.productName("grblHAL display");
     USB.begin();
-    xTaskCreatePinnedToCore(usb_task, "usb_link", 4096, NULL, 5, &usb_task_handle, 0);
+    xTaskCreatePinnedToCore(usb_task, "usb_link", 6144, NULL, 5, &usb_task_handle, 0);
 
     link_use(&usb_stream);
 }

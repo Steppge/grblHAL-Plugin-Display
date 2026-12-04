@@ -124,9 +124,20 @@ static char host[33] = WIFI_HOST_DEFAULT;
 static char m_ssid[33] = "", m_pass[65] = "";      // machine network of the Octopus-Bridge, see wlan.h
 static bool home_mode = false;      // in the network of wifi_cfg although paired: firmware update
 static bool machine_ok = true;      // the display is not on the USB cable of the bridge
-static bool deck_mode = false;      // PC-Deck mode: only the home network, also with "Home: Off"
-// After a start the home network first, for the time (the machine network has no internet, the board no
-// clock): until the time is set, at most TIME_BOOT_MS after setup(), then the machine network.
+static bool deck_mode = false;      // PC-Deck mode: never the machine network, the home network by deck_net
+static bool deck_net = true;        // PC-Deck mode: home network on (no app over USB), also with "Home: Off"
+// TIME_BOOT 1: after a start the home network first, for the time (the machine network has no internet, the
+// board no clock): until the time is set, at most TIME_BOOT_MS after setup(), then the machine network.
+// Off by default since 2026-12-03: the switch home -> machine network hung the display (hardware watchdog);
+// the time comes from the PC-Deck app, NTP while the home network is the normal one, or over a restart.
+#ifndef TIME_BOOT
+#define TIME_BOOT       0
+#endif
+// TIME_NTP 0: no NTP at all (since 2026-12-03, less WiFi traffic while the hangs are hunted), the time only
+// from the PC-Deck app and over a restart
+#ifndef TIME_NTP
+#define TIME_NTP        0
+#endif
 #define TIME_BOOT_MS    10000
 static bool time_boot = false;
 
@@ -134,6 +145,13 @@ static bool time_boot = false;
 static bool use_machine (void)
 {
     return *m_ssid && machine_ok && !home_mode && !deck_mode && !time_boot;
+}
+
+// the home network wanted: for a firmware update; as a PC-Deck only without the app on USB (wifi_deck_net),
+// whatever "Home" says; otherwise by "Home: On/Off"
+static bool home_wanted (void)
+{
+    return home_mode || (deck_mode ? deck_net : wifi_cfg.enabled);
 }
 
 #ifndef TIME_TZ                 // POSIX time zone, can be set in display_config.h
@@ -347,9 +365,9 @@ static void start (void)
     // the machine network of a bridge is on without the USB cable, wifi_cfg.enabled only switches the
     // home network; paired, the radio stays on (the co-processor of the ESP32-P4 does not like a quick
     // off and on, the cable may be pulled any moment)
-    if(!use_machine() && (!(wifi_cfg.enabled || deck_mode || time_boot) || !*wifi_cfg.ssid)) {
+    if(!use_machine() && (!(home_wanted() || time_boot) || !*wifi_cfg.ssid)) {
         if(board_ready) {
-            if(*m_ssid)
+            if(*m_ssid || deck_mode)       // PC-Deck: the app may leave USB any moment, radio stays on
                 WiFi.disconnect();
             else {
                 WiFi.disconnect(true);
@@ -406,7 +424,7 @@ void wifi_begin (void (*progress)(unsigned pct))
     web_mode = prefs.getUChar("web", Web_View);
     if(!*host)
         strcpy(host, WIFI_HOST_DEFAULT);
-    time_boot = *m_ssid && *wifi_cfg.ssid;     // paired with a bridge and a home network known
+    time_boot = TIME_BOOT && *m_ssid && *wifi_cfg.ssid;     // paired with a bridge and a home network known
 
     setenv("TZ", TIME_TZ, 1);       // local time also before the first sync
     tzset();
@@ -448,7 +466,7 @@ void wifi_poll (bool updates_allowed)
     if(time_boot && boot_end && (wifi_time_valid() || millis() - boot_end > TIME_BOOT_MS)) {
         time_boot = false;
         Serial.printf("WiFi: time %s after %lu ms\n", wifi_time_valid() ? "set" : "not available", (unsigned long)(millis() - boot_end));
-        if(use_machine() || !(wifi_cfg.enabled || deck_mode))
+        if(use_machine() || !home_wanted())
             start();
         return;
     }
@@ -717,7 +735,7 @@ void wifi_time_poll (void)
 {
     uint32_t now = millis();
 
-    if(!use_machine() && !update_mode && state == Wifi_Connected && (int32_t)(now - time_next) >= 0) {
+    if(TIME_NTP && !use_machine() && !update_mode && state == Wifi_Connected && (int32_t)(now - time_next) >= 0) {
         configTzTime(TIME_TZ, "pool.ntp.org", "time.google.com");
         time_next = now + TIME_RESYNC_MS;
     }
@@ -756,6 +774,20 @@ void wifi_deck_mode (bool on)
         deck_mode = on;
         start();
     }
+}
+
+void wifi_deck_net (bool on)
+{
+    if(on != deck_net) {
+        deck_net = on;
+        if(deck_mode)
+            start();
+    }
+}
+
+bool wifi_deck_net_on (void)
+{
+    return deck_net;
 }
 
 bool wifi_update_mode_on (void)

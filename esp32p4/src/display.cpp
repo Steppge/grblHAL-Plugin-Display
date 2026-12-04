@@ -18,6 +18,8 @@
 #include "display.h"
 #include <esp_system.h>
 #include <esp_attr.h>
+#include <esp_rtc_time.h>
+#include <sys/time.h>
 #include <stdarg.h>
 #include <soc/mipi_dsi_bridge_struct.h>
 #include "pins.h"
@@ -45,6 +47,14 @@ static __NOINIT_ATTR struct {
     uint32_t magic, boots, underruns, resyncs;
 } kept;
 static const char *reset_why = "";
+
+// The time of day over a restart that is not a power-on: the last second with a valid clock and the RTC timer
+// then, which keeps counting through a watchdog or software reset (LP RAM, like the trace).
+#define CLOCK_MAGIC 0x434C4B31u
+static RTC_NOINIT_ATTR struct {
+    uint32_t magic;
+    int64_t epoch_us, rtc_us;
+} clock_kept;
 
 #define TRACE_MAGIC 0x54524331u
 #define TRACE_N     32
@@ -281,7 +291,19 @@ bool display_resync (void)
 // from loop(): after an underrun restart the video output, the flag set again by the restart itself is dropped
 void display_poll (void)
 {
-    static uint32_t last = 0;
+    static uint32_t last = 0, last_clock = 0;
+
+    // once a second: the time of day for a restart, only while it is valid (set after 2023)
+    if(millis() - last_clock >= 1000) {
+        last_clock = millis();
+        struct timeval tv;
+        gettimeofday(&tv, NULL);
+        if(tv.tv_sec > 1700000000) {
+            clock_kept.epoch_us = (int64_t)tv.tv_sec * 1000000 + tv.tv_usec;
+            clock_kept.rtc_us = (int64_t)esp_rtc_get_time_us();
+            clock_kept.magic = CLOCK_MAGIC;
+        }
+    }
 
     if(!underrun)
         return;
@@ -327,6 +349,18 @@ void display_boot_info (void)
     }
     kept.boots++;
     reset_why = reset_text(r);
+
+    // the time of day from before the restart, moved on by the RTC timer (at most a day, else not trusted)
+    if(clock_kept.magic == CLOCK_MAGIC && r != ESP_RST_POWERON && r != ESP_RST_BROWNOUT) {
+        int64_t gone = (int64_t)esp_rtc_get_time_us() - clock_kept.rtc_us;
+        if(gone > 0 && gone < 86400LL * 1000000) {
+            int64_t t = clock_kept.epoch_us + gone;
+            struct timeval tv = { (time_t)(t / 1000000), (suseconds_t)(t % 1000000) };
+            settimeofday(&tv, NULL);
+            Serial.printf("clock kept over the restart (%lld ms later)\n", (long long)(gone / 1000));
+        }
+    }
+    clock_kept.magic = 0;       // set again once a second while the clock is valid
 
     // the trace of the run before: kept after an unexpected start, then a new one
     if(tr.magic == TRACE_MAGIC && r != ESP_RST_POWERON && r != ESP_RST_BROWNOUT && r != ESP_RST_SW &&

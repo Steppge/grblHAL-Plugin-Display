@@ -33,6 +33,19 @@
 #define CLOCK 1
 #endif
 
+// 1 = after each start, when paired, first up to 10 s in the home network for the time, then the machine network.
+// 0 = straight into the machine network (no network switch at the start); the time then comes from the PC-Deck
+//     app, NTP while on the USB cable or not paired, and survives a restart that is not a power-on.
+#ifndef TIME_BOOT
+#define TIME_BOOT 0
+#endif
+
+// 1 = time over NTP while the home network is the active one; 0 = no NTP, the time only from the PC-Deck app
+//     (and kept over a restart that is not a power-on)
+#ifndef TIME_NTP
+#define TIME_NTP 0
+#endif
+
 // ---------------------------------------------------------------- rotary encoder
 
 // EC11 encoder on J7: turning = feed override, push = reset to 100 %.
