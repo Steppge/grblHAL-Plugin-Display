@@ -20,7 +20,6 @@
 #include "link.h"
 #include "wlan.h"
 #include "usb_link.h"
-#include "deck.h"
 #include "display.h"
 
 #define BRIDGE_LINK_PORT    5000    // TCP
@@ -202,13 +201,13 @@ static void usb_task (void *arg)
                 tcp.write(buf, n);
         }
 
-#if GAMEPAD && BIGDECK
+#if GAMEPAD
         trace_step(1, 4);
-        // gamepad receiver radio: off while the PC-Deck mode is shown (receiver sketch 1.9, $PW), said
+        // gamepad receiver radio on (receiver sketch 1.9, $PW; the Big-Deck firmware may switch it off), said
         // again every 2 s (a receiver that restarted). Leading \n: ends a line of the controller cut short.
         static uint32_t pw_last = 0;
         static int pw_sent = -1;
-        int pw = deck_mode() ? 0 : 1;
+        int pw = 1;
         if(!gp_held && (pw != pw_sent || millis() - pw_last >= 2000)) {
             char body[8];
             uint8_t sum = 0;

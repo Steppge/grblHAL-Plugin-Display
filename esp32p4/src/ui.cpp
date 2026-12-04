@@ -20,7 +20,8 @@
 #include "wlan.h"
 #include "display.h"
 #include "usb_link.h"
-#include "deck.h"
+#include "idle.h"
+#include "app_slots.h"
 #include "battery.h"
 #include "touch.h"
 
@@ -698,7 +699,7 @@ static void screen_show (screen_t s)
     show(lbl_bt, top);
     show(lbl_lock, top);
     show(lbl_batt, top);
-    show(b_mode->obj, top && BIGDECK);
+    show(b_mode->obj, top && app_other_deck());
     if(s == S_Main)
         btn_set(b_menu, LV_SYMBOL_LIST, NULL, 0, 0, A_Menu);
     else
@@ -945,9 +946,9 @@ static void build_topbar (lv_obj_t *s)
     lv_obj_set_pos(lbl_pwr, 400, 15);
     lbl_wcs = label(s, &lv_font_montserrat_24, COL_WCS, "G54");
     lv_obj_set_pos(lbl_wcs, 500, 15);
-    b_mode = btn(s, 556, 6, 66, 46, 14, NULL, "PC", 0, 0, A_Mode);    // CNC <-> PC-Deck
-    if(!BIGDECK)
-        lv_obj_add_flag(b_mode->obj, LV_OBJ_FLAG_HIDDEN);           // CNC only: no PC-Deck mode
+    b_mode = btn(s, 556, 6, 66, 46, 14, NULL, "PC", 0, 0, A_Mode);    // to the Big-Deck firmware (app_slots.h)
+    if(!app_other_deck())
+        lv_obj_add_flag(b_mode->obj, LV_OBJ_FLAG_HIDDEN);           // no Big-Deck in the other slot
     lbl_clock = label(s, &lv_font_montserrat_24, 0xEBEEFA, "");     // empty until the time is known
     lv_obj_set_style_text_align(lbl_clock, LV_TEXT_ALIGN_RIGHT, 0);
     lv_obj_set_width(lbl_clock, 72);
@@ -1583,8 +1584,8 @@ static void groups_fill (void)
 
     // dimming of this screen: Off, 1, 2, 5, 10, 30 minutes without a job, each tap the next
     char dim[16];
-    if(deck_cnc_dim())
-        snprintf(dim, sizeof(dim), "%u min", deck_cnc_dim());
+    if(idle_minutes())
+        snprintf(dim, sizeof(dim), "%u min", idle_minutes());
     else
         strcpy(dim, "Off");
     lv_obj_t *dr = list_row(grp_list, "Dim display (no job running)", dim, false);
@@ -1593,10 +1594,10 @@ static void groups_fill (void)
         if(!tap_valid())
             return;
         int k = 0;
-        while(k < (int)sizeof(steps) - 1 && steps[k] != deck_cnc_dim())
+        while(k < (int)sizeof(steps) - 1 && steps[k] != idle_minutes())
             k++;
         uint8_t m = steps[(k + 1) % sizeof(steps)];
-        deck_set_cnc_dim(m);
+        idle_set_minutes(m);
         lv_obj_t *v = lv_obj_get_child((lv_obj_t *)lv_event_get_target(e), 1);
         if(v) {
             if(m)
@@ -2289,18 +2290,17 @@ static void action_run (int action, int arg)
     switch(action) {
         case A_Menu:        screen_show(S_Menu); break;
         case A_Mode: {
-            // without the USB cable the PC-Deck leaves the machine network: not while a job runs from a sender
-            bool on = !deck_mode();
+            // restart into the Big-Deck firmware: the link to the machine ends, so not while a job runs
+            // through the display (SD jobs of the controller go on)
             bool idle = !mc.online || mc.state == STATE_IDLE || (mc.state & (STATE_ALARM | STATE_ESTOP)) ||
                         (mc.flags & DL_FLAG_SD_JOB);
-            if(on && !usb_link_mounted() && !idle)
-                banner_show("Not while a job runs from the sender (SD jobs go on)", COL_ORANGE2, 3000);
+            if(!idle)
+                banner_show("Not while a job runs (SD jobs go on)", COL_ORANGE2, 3000);
             else {
-                deck_set_mode(on);
-                show(b_menu->obj, !on);
-                set_text(b_mode->text, on ? "CNC" : "PC");
-                btn_layout(b_mode);
-                btn_colors(b_mode, on ? COL_GREEN1 : 0, on ? COL_GREEN2 : 0);
+                banner_show("Starting the Big-Deck ...", COL_GREEN2, 5000);
+                lv_refr_now(NULL);
+                if(!app_switch(false))      // restarts when it works
+                    banner_show("Big-Deck firmware not found in the other app slot", COL_ORANGE2, 3000);
             }
             break;
         }
@@ -2663,7 +2663,7 @@ static void update_topbar (void)
     // Bluetooth symbol while a gamepad controller is connected, red with its buttons enabled (Options)
     bool pad = mc.online && (mc.gp_flags & GP_CONNECTED);
     set_text(lbl_bt, pad ? LV_SYMBOL_BLUETOOTH : "");
-    set_text(lbl_lock, touch_locked && !deck_mode() ? LV_SYMBOL_EYE_CLOSE : "");
+    set_text(lbl_lock, touch_locked ? LV_SYMBOL_EYE_CLOSE : "");
     text_color(lbl_bt, C(mc.gp_flags & GP_ENABLED ? COL_RED1 : COL_Z));
 
     link_path_t lp = usb_link_path();
@@ -3164,7 +3164,7 @@ void ui_update (void)
         lv_obj_set_style_bg_color(lost_box, C(mode == 1 ? COL_BG2 : COL_RED2), 0);
         set_text(lost_lbl, mode == 1 ? LV_SYMBOL_HOME "  Homing ..." : LV_SYMBOL_WARNING "  No connection to the machine");
     }
-    show(lost_box, !deck_mode() && mode != 0);
+    show(lost_box, mode != 0);
 
     // job: from leaving idle into a cycle until idle again (holds included)
     bool job = !!(mc.state & (STATE_CYCLE | STATE_HOLD | STATE_TOOL_CHANGE));
@@ -3246,7 +3246,7 @@ static bool lock_exempt (int action)
 
 static bool touch_allow (lv_point_t p)
 {
-    if(!touch_locked || deck_mode() || deck_dimmed())   // dimmed: the touch only wakes
+    if(!touch_locked || idle_dimmed())     // dimmed: the touch only wakes
         return true;
 
     lv_obj_t *o = lv_indev_search_obj(lv_layer_top(), &p);
@@ -3271,12 +3271,6 @@ void ui_touch_lock_toggle (void)
         beep(1, 150, 0);
         banner_show("Touch unlocked", COL_GREEN2, 1500);
     }
-}
-
-void ui_set_deck_mode (bool on)
-{
-    if(BIGDECK && on != deck_mode())
-        action_run(A_Mode, 0);
 }
 
 void ui_init (void)
@@ -3310,7 +3304,6 @@ void ui_init (void)
     build_settings(scr_obj[S_SetGroups], scr_obj[S_SetList], scr_obj[S_SetEdit]);
     build_wifi(scr_obj[S_Wifi]);
     build_gamepad(scr_obj[S_Gamepad]);
-    deck_ui(root, 60);              // PC-Deck page below the status bar, over the machine screens
     build_topbar(root);
     build_fw(root);
     build_banner(root);

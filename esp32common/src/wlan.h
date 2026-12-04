@@ -21,6 +21,9 @@ extern wifi_cfg_t wifi_cfg;
 
 void wifi_begin (void (*progress)(unsigned pct));  // progress: update running, 0..100
 void wifi_board_init (void);                // board specific setup, weak, called by wifi_begin()
+// update target checks, weak (all allowed); the ESP32-P4 protects the Big-Deck in its other app slot
+bool wifi_update_image_ok (const uint8_t *head, size_t n, const char **why);
+bool wifi_ota_allowed (void);
 void wifi_boot_done (void);                 // end of setup(): the first connection comes WIFI_BOOT_MS later
 void wifi_poll (bool updates_allowed);
 void wifi_apply (void);                     // store wifi_cfg and (re)start or stop WiFi
@@ -50,9 +53,6 @@ bool wifi_time_valid (void);                // localtime() is set (time zone Ger
 
 // Firmware update: the network in wifi_cfg until switched off again
 void wifi_update_mode (bool on);
-void wifi_deck_mode (bool on);          // PC-Deck mode: home network only, never the machine network
-void wifi_deck_net (bool on);           // PC-Deck mode: home network on/off (off while the app is on USB)
-bool wifi_deck_net_on (void);
 bool wifi_update_mode_on (void);
 uint8_t wifi_web_mode (void);               // web interface: 0 off, 1 view, 2 control (web.h)
 void wifi_set_web_mode (uint8_t mode);      // stored

@@ -6,7 +6,6 @@
 // That file is read first if it exists and is not part of the repository (.gitignore), so your
 // settings survive an update. Example my_display_config.h:
 //
-//   #define BIGDECK 1
 //   #define BATTERY 0
 //
 // The fixed pins of the board (panel, touch, speaker, WiFi chip) are in pins.h.
@@ -15,19 +14,11 @@
 #include "my_display_config.h"
 #endif
 
-// ---------------------------------------------------------------- PC-Deck mode
-
-// 0 = CNC/laser display only (default).
-// 1 = adds the "PC" key in the status bar: the display then works as a deck of the PC-Deck app
-//     (tiles, volume, over the USB-C "UART" or the home network). Only useful with the PC-Deck app.
-#ifndef BIGDECK
-#define BIGDECK 0
-#endif
-
 // ---------------------------------------------------------------- clock
 
 // 1 = time in the status bar, job end as a time of day, clock on the dimmed screen.
-//     The time comes over NTP from the home network (enter it on the WiFi screen) or from the PC-Deck app.
+//     The time comes from the Big-Deck firmware (PC-Deck app), kept over the switch between the two
+//     firmwares and over a restart, or over NTP with TIME_NTP 1.
 // 0 = no clock: the job line shows the time left, the dimmed screen stays dark.
 #ifndef CLOCK
 #define CLOCK 1
@@ -137,8 +128,8 @@
 #define WIFI_TX_QDBM    76
 #endif
 
-// Console UART (USB-C "UART", CH340, COM port of the PC-Deck app and the console tools). The PC-Deck app
-// (bigdeck_baud), tools/shot.py and tools/gp_update.py (CONSOLE_BAUD) must use the same speed.
+// Console UART (USB-C "UART", CH340). tools/shot.py and tools/gp_update.py (CONSOLE_BAUD) must use the
+// same speed.
 #ifndef CONSOLE_BAUD
 #define CONSOLE_BAUD    921600
 #endif

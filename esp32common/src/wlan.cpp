@@ -92,7 +92,7 @@ private:
 };
 
 static FastWebServer server(80);
-static bool updates_ok = false, upload_ok = false;
+static bool updates_ok = false, upload_ok = false, upload_first = false;
 static uint8_t web_mode = Web_View;
 static wifi_state_t state = Wifi_Off;
 static bool scan_failed = false, scan_paused = false;  // a connection attempt waits for the scan
@@ -124,8 +124,6 @@ static char host[33] = WIFI_HOST_DEFAULT;
 static char m_ssid[33] = "", m_pass[65] = "";      // machine network of the Octopus-Bridge, see wlan.h
 static bool home_mode = false;      // in the network of wifi_cfg although paired: firmware update
 static bool machine_ok = true;      // the display is not on the USB cable of the bridge
-static bool deck_mode = false;      // PC-Deck mode: never the machine network, the home network by deck_net
-static bool deck_net = true;        // PC-Deck mode: home network on (no app over USB), also with "Home: Off"
 // TIME_BOOT 1: after a start the home network first, for the time (the machine network has no internet, the
 // board no clock): until the time is set, at most TIME_BOOT_MS after setup(), then the machine network.
 // Off by default since 2026-12-03: the switch home -> machine network hung the display (hardware watchdog);
@@ -141,17 +139,10 @@ static bool deck_net = true;        // PC-Deck mode: home network on (no app ove
 #define TIME_BOOT_MS    10000
 static bool time_boot = false;
 
-// the machine network is used when paired, without the USB cable, not for a firmware update and not as a PC-Deck
+// the machine network is used when paired, without the USB cable and not for a firmware update
 static bool use_machine (void)
 {
-    return *m_ssid && machine_ok && !home_mode && !deck_mode && !time_boot;
-}
-
-// the home network wanted: for a firmware update; as a PC-Deck only without the app on USB (wifi_deck_net),
-// whatever "Home" says; otherwise by "Home: On/Off"
-static bool home_wanted (void)
-{
-    return home_mode || (deck_mode ? deck_net : wifi_cfg.enabled);
+    return *m_ssid && machine_ok && !home_mode && !time_boot;
 }
 
 #ifndef TIME_TZ                 // POSIX time zone, can be set in display_config.h
@@ -249,6 +240,21 @@ static const char update_page[] =
     "<form method=POST action=/update enctype=multipart/form-data><input type=file name=firmware accept=.bin><br>"
     "<button>Update</button></form></body></html>";
 
+// Where an update goes: the board may refuse an image (ESP32-P4: the other app slot holds the Big-Deck,
+// app_slots.h). The first block of the image, at least 0x70 bytes; why: the reason if not.
+bool __attribute__((weak)) wifi_update_image_ok (const uint8_t *head, size_t n, const char **why)
+{
+    return true;
+}
+
+// ArduinoOTA hands no image header before it writes: only where every image may go
+bool __attribute__((weak)) wifi_ota_allowed (void)
+{
+    return true;
+}
+
+static const char *upload_why = NULL;
+
 // the OTA password (upload page) or the token of a browser logged in for control (web interface)
 static bool update_auth (void)
 {
@@ -267,7 +273,8 @@ static void update_setup (void)
         bool ok = upload_ok && !Update.hasError();
         server.sendHeader("Connection", "close");
         server.send(ok ? 200 : 400, "text/plain", ok ? "Update done, restarting" :
-                    !update_auth() ? "Wrong password" : !updates_ok ? "Not now: the machine is busy" : "Update failed");
+                    !update_auth() ? "Wrong password" : !updates_ok ? "Not now: the machine is busy" :
+                    upload_why ? upload_why : "Update failed");
         if(ok) {
             delay(500);
             ESP.restart();
@@ -278,9 +285,18 @@ static void update_setup (void)
             // with the file size (web interface: /update?size=n) the progress counts to the end of the file,
             // without it to the end of the partition
             long size = server.hasArg("size") ? server.arg("size").toInt() : 0;
+            upload_why = NULL;
             upload_ok = update_auth() && updates_ok && Update.begin(size > 0 ? (size_t)size : UPDATE_SIZE_UNKNOWN);
+            upload_first = true;
         }
         else if(up.status == UPLOAD_FILE_WRITE) {
+            if(upload_ok && upload_first) {
+                upload_first = false;
+                if(!wifi_update_image_ok(up.buf, up.currentSize, &upload_why)) {
+                    Update.abort();
+                    upload_ok = false;
+                }
+            }
             if(upload_ok && Update.write(up.buf, up.currentSize) != up.currentSize)
                 upload_ok = false;
         } else if(up.status == UPLOAD_FILE_END) {
@@ -365,9 +381,9 @@ static void start (void)
     // the machine network of a bridge is on without the USB cable, wifi_cfg.enabled only switches the
     // home network; paired, the radio stays on (the co-processor of the ESP32-P4 does not like a quick
     // off and on, the cable may be pulled any moment)
-    if(!use_machine() && (!(home_wanted() || time_boot) || !*wifi_cfg.ssid)) {
+    if(!use_machine() && (!(wifi_cfg.enabled || time_boot) || !*wifi_cfg.ssid)) {
         if(board_ready) {
-            if(*m_ssid || deck_mode)       // PC-Deck: the app may leave USB any moment, radio stays on
+            if(*m_ssid)
                 WiFi.disconnect();
             else {
                 WiFi.disconnect(true);
@@ -466,7 +482,7 @@ void wifi_poll (bool updates_allowed)
     if(time_boot && boot_end && (wifi_time_valid() || millis() - boot_end > TIME_BOOT_MS)) {
         time_boot = false;
         Serial.printf("WiFi: time %s after %lu ms\n", wifi_time_valid() ? "set" : "not available", (unsigned long)(millis() - boot_end));
-        if(use_machine() || !home_wanted())
+        if(use_machine() || !wifi_cfg.enabled)
             start();
         return;
     }
@@ -530,7 +546,7 @@ void wifi_poll (bool updates_allowed)
     // the web interface always, firmware updates only while the machine is idle, in alarm or not connected
     if(state == Wifi_Connected && services) {
         updates_ok = updates_allowed;
-        if(updates_allowed && *wifi_cfg.ota)
+        if(updates_allowed && *wifi_cfg.ota && wifi_ota_allowed())
             ArduinoOTA.handle();
         server.handleClient();
         web_poll();
@@ -766,28 +782,6 @@ void wifi_update_mode (bool on)
         prefs.putBytes("cfg", &wifi_cfg, sizeof(wifi_cfg));
     }
     to_home(on);
-}
-
-void wifi_deck_mode (bool on)
-{
-    if(on != deck_mode) {
-        deck_mode = on;
-        start();
-    }
-}
-
-void wifi_deck_net (bool on)
-{
-    if(on != deck_net) {
-        deck_net = on;
-        if(deck_mode)
-            start();
-    }
-}
-
-bool wifi_deck_net_on (void)
-{
-    return deck_net;
 }
 
 bool wifi_update_mode_on (void)

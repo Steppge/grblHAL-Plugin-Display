@@ -224,7 +224,6 @@ which is read first and ignored by git, so they survive an update.
 | `ENCODER` | 1 | EC11 encoder on J7 (GPIO50 A, GPIO51 B, GPIO5 push button): feed override, hold 1.5 s = 100 %, short push = touch lock (Hold/Stop still work) |
 | `BATTERY` | 1 | battery voltage on J7 GPIO53 (1 MOhm / 1 MOhm divider): symbol, percent, run time |
 | `GAMEPAD` | 1 | gamepad receiver on J7 (GPIO2 TX, GPIO3 RX), passed through to the controller |
-| `BIGDECK` | 0 | PC-Deck mode, only useful with the PC-Deck app |
 
 Unused parts can stay enabled, but a switched off part also frees its pins and hides its symbols.
 
@@ -240,6 +239,10 @@ All four firmwares of the P4 setup (Octopus, bridge, display, gamepad receiver) 
    - or Settings - Display firmware, OK: the display goes to the home network (set it on the WiFi screen first)
      and waits for the firmware; upload `firmware.bin` on `http://<name>.local/update` (user `admin`, the OTA
      password) or with PlatformIO OTA (espota). Only while the machine is idle.
+
+### Second firmware: Big-Deck
+
+The flash has two app slots. This CNC firmware runs from `app0` (0x10000). The Big-Deck firmware of the PC-Deck project can sit in `app1` (0x650000), flashed there with esptool. With a Big-Deck in `app1` the key **PC** in the status bar (or `app switch` on the console) restarts into it; `app` shows both slots. While `app1` holds the Big-Deck, updates over the SD card or WiFi only accept a Big-Deck image (they always write the other slot): update the CNC firmware over USB at 0x10000 then.
 
 ### Housing
 

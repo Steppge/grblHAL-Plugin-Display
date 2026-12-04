@@ -98,7 +98,7 @@ void trace (const char *fmt, ...)
 
 // names of the steps of trace_step(): loop() (main.cpp), usb_link task (usb_link.cpp), LVGL flush (here)
 static const char *const step_names[3][12] = {
-    { "-", "link_poll", "deck_poll", "display_poll", "battery_poll", "wifi_poll", "wifi_time_poll", "usb/wifi machine",
+    { "-", "link_poll", "console/knob/idle", "display_poll", "battery_poll", "wifi_poll", "wifi_time_poll", "usb/wifi machine",
       "ui_update", "lv_timer_handler", "delay" },
     { "-", "net_update", "link rx", "link tx", "gamepad PW", "gamepad to D1", "gamepad udp", "D1 read", "delay" },
     { "-", "flush start", "flush queued", "flush done" },

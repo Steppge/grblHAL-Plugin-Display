@@ -12,6 +12,7 @@
 
 #include <Arduino.h>
 #include <Update.h>
+#include "app_slots.h"
 #include <lvgl.h>
 #include <esp_vfs_fat.h>
 #include <sdmmc_cmd.h>
@@ -364,6 +365,17 @@ static bool flash (FILE *f, size_t size)
 
     // from PSRAM: the WiFi chip link needs the internal memory afterwards
     uint8_t *buf = (uint8_t *)heap_caps_malloc(chunk, MALLOC_CAP_SPIRAM);
+
+    // the other app slot may hold the Big-Deck: then only a Big-Deck image goes there (app_slots.h)
+    const char *why = NULL;
+    if(buf && !app_image_ok(buf, fread(buf, 1, 256, f), &why)) {
+        Serial.printf("SD update: %s\n", why);
+        screen(why, -1);
+        delay(4000);
+        free(buf);
+        return false;
+    }
+    fseek(f, 0, SEEK_SET);
     if(buf == NULL || !Update.begin(size)) {
         Serial.printf("SD update: %s\n", buf ? Update.errorString() : "no memory");
         free(buf);
