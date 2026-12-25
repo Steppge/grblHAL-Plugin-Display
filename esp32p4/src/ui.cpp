@@ -58,7 +58,7 @@ enum action_t {
     A_Step0, A_Step1, A_Step2, A_Step3, A_Step4,
     A_PlateDn, A_PlateUp, A_PFeedDn, A_PFeedUp, A_Probe,
     A_LPwrDn, A_LPwrUp, A_LTimeDn, A_LTimeUp, A_Fire,
-    A_SdRefresh, A_SdRun, A_SdPick,
+    A_SdRefresh, A_SdRun, A_SdPick, A_SdDel, A_SdDelAsk, A_SdDelYes, A_SdDelNo,
     A_ScrSettings, A_Key, A_KeyDel, A_KeyClr, A_KeyNow, A_Save, A_JobReset,
     A_ScrWifi, A_WifiToggle, A_WifiSave, A_WifiScan, A_WebMode, A_FwOk, A_FwCancel,
     A_GpChange, A_GpCancel, A_GpDefaults, A_GpPair, A_GpForget, A_Mode,
@@ -211,10 +211,19 @@ static ui_btn_t *b_wifi_toggle, *b_web;
 static lv_obj_t *fw_box, *fw_status;    // Settings > Display firmware: update dialog
 static lv_obj_t *lost_box, *lost_lbl;   // message in the middle while the controller is not connected
 static ui_btn_t *b_fw_ok;
-static ui_btn_t *b_sd_run;
+static ui_btn_t *b_sd_run, *b_sd_del;
 static char sd_sel[64] = "";
 static uint16_t files_seq = 0, msg_seq = 0;
-static bool sd_dirty = false;
+static bool sd_dirty = false;           // the selection changed: recolor the rows (the list is not rebuilt)
+// delete mode: taps mark files, "Delete (n)" asks, then $FD=/<file> is sent for each marked file
+static lv_obj_t *sd_row[LINK_FILES_MAX], *sd_chk[LINK_FILES_MAX];
+static bool sd_mark[LINK_FILES_MAX];
+static int sd_rows = 0;                // rows built by sd_fill()
+static bool sd_del_mode = false;
+static int sd_del_next = -1;            // >= 0: deleting, index of the next marked file to send
+static int sd_del_done = 0, sd_del_total = 0;
+static lv_obj_t *sd_del_box, *sd_del_text;
+static void sd_del_mode_set (bool on);
 
 // state
 static bool job_mode = false, unlock_pending = false;
@@ -740,6 +749,7 @@ static void screen_show (screen_t s)
         files.done = false;
         link_send("FL");
         set_text(sd_msg, "Loading...");
+        sd_del_mode_set(false);
     }
     *msg = '\0';
     last_map = 0;
@@ -2086,42 +2096,98 @@ static void build_sd (lv_obj_t *s)
     btn(s, 784, CARD_Y, 228, 110, 18, LV_SYMBOL_REFRESH, "Refresh", 0, 0, A_SdRefresh);
     sd_msg = msg_label(s, 784, 192, 228);
     lv_obj_set_style_text_font(sd_msg, &lv_font_montserrat_20, 0);
+    b_sd_del = btn(s, 784, 330, 228, 76, 16, LV_SYMBOL_TRASH, "Delete", 0, 0, A_SdDel);
     b_sd_run = btn(s, 784, 420, 228, 168, 20, LV_SYMBOL_OK, "Load", COL_GREEN1, COL_GREEN2, A_SdRun);
+
+    // confirmation for deleting the marked files
+    sd_del_box = box(s, 0, 0, SCR_W, SCR_H);
+    lv_obj_set_style_bg_color(sd_del_box, C(COL_BG2), 0);
+    lv_obj_set_style_bg_opa(sd_del_box, 235, 0);
+    lv_obj_add_flag(sd_del_box, LV_OBJ_FLAG_CLICKABLE);     // nothing below reacts meanwhile
+    lv_obj_t *card = glass(sd_del_box, 212, 90, 600, 420, 18);
+    sd_del_text = label(card, &lv_font_montserrat_24, COL_TEXT, "");
+    lv_label_set_long_mode(sd_del_text, LV_LABEL_LONG_CLIP);
+    lv_obj_set_size(sd_del_text, 544, 290);
+    lv_obj_set_pos(sd_del_text, 28, 24);
+    btn(card, 28, 324, 260, 72, 16, LV_SYMBOL_TRASH, "Yes", COL_RED1, COL_RED2, A_SdDelYes);
+    btn(card, 312, 324, 260, 72, 16, LV_SYMBOL_CLOSE, "No", 0, 0, A_SdDelNo);
+    show(sd_del_box, false);
+}
+
+static int sd_marked (void)
+{
+    int n = 0;
+
+    for(int i = 0; i < files.count; i++)
+        n += sd_mark[i];
+
+    return n;
+}
+
+// row colors and check marks after a tap, without rebuilding the list (that would scroll it to the top)
+static void sd_recolor (void)
+{
+    for(int i = 0; i < files.count && i < sd_rows; i++) {
+        bool on = sd_del_mode ? sd_mark[i] : !strcmp(files.name[i], sd_sel);
+        lv_obj_set_style_bg_color(sd_row[i], C(on ? (sd_del_mode ? COL_RED1 : COL_FEED2) : COL_CARD), 0);
+        lv_obj_set_style_bg_opa(sd_row[i], on ? LV_OPA_COVER : 120, 0);
+        show(sd_chk[i], sd_del_mode && sd_mark[i]);
+    }
+}
+
+static void sd_del_mode_set (bool on)
+{
+    sd_del_mode = on;
+    memset(sd_mark, 0, sizeof(sd_mark));
+    sd_del_next = -1;
+    show(sd_del_box, false);
+    if(files.count > 0)
+        sd_recolor();
 }
 
 static void sd_fill (void)
 {
     lv_obj_clean(sd_list);
+    memset(sd_mark, 0, sizeof(sd_mark));
+    sd_rows = files.count > 0 ? files.count : 0;
+
+    lv_obj_t *sel_row = NULL;
 
     for(int i = 0; i < files.count; i++) {
-        lv_obj_t *r = lv_button_create(sd_list);
+        lv_obj_t *r = sd_row[i] = lv_button_create(sd_list);
         lv_obj_remove_style_all(r);
         lv_obj_set_size(r, LV_PCT(100), 64);
         lv_obj_set_style_radius(r, 12, 0);
-        bool sel = !strcmp(files.name[i], sd_sel);
-        lv_obj_set_style_bg_color(r, C(sel ? COL_FEED2 : COL_CARD), 0);
-        lv_obj_set_style_bg_opa(r, sel ? LV_OPA_COVER : 120, 0);
         tap_guard(r);
         lv_obj_t *l = label(r, &lv_font_montserrat_20, COL_TEXT, files.name[i]);
         lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
-        lv_obj_set_width(l, 620);
+        lv_obj_set_width(l, 580);
         lv_obj_align(l, LV_ALIGN_LEFT_MID, 14, 0);
-        // the list is rebuilt in update_screen(), not while the row's own event runs
+        sd_chk[i] = label(r, &lv_font_montserrat_24, COL_TEXT, LV_SYMBOL_OK);
+        lv_obj_align(sd_chk[i], LV_ALIGN_RIGHT_MID, -14, 0);
+        if(!strcmp(files.name[i], sd_sel))
+            sel_row = r;
+        // only colors change here, the list itself is rebuilt in update_screen() for a new file list
         lv_obj_add_event_cb(r, [](lv_event_t *e) {
-            if(!tap_valid())
+            if(!tap_valid() || sd_del_next >= 0)
                 return;
-            strlcpy(sd_sel, files.name[(int)(intptr_t)lv_event_get_user_data(e)], sizeof(sd_sel));
-            link_preview(sd_sel);
+            int i = (int)(intptr_t)lv_event_get_user_data(e);
+            if(sd_del_mode)
+                sd_mark[i] = !sd_mark[i];
+            else {
+                strlcpy(sd_sel, files.name[i], sizeof(sd_sel));
+                link_preview(sd_sel);
+            }
             sd_dirty = true;
         }, LV_EVENT_CLICKED, (void *)(intptr_t)i);
     }
 
-    if(files.count < 0)
-        set_text(sd_msg, "No SD card");
-    else if(files.count == 0)
-        set_text(sd_msg, "No files");
-    else
-        set_text(sd_msg, *sd_sel ? sd_sel : "Tap a file");
+    sd_recolor();
+    // a new list starts at the selected file, so it is visible without scrolling
+    if(sel_row) {
+        lv_obj_update_layout(sd_list);
+        lv_obj_scroll_to_view(sel_row, LV_ANIM_OFF);
+    }
 }
 
 // ------------------------------------------------------------------------
@@ -2549,6 +2615,32 @@ static void action_run (int action, int arg)
             link_send(cmd);
             break;
         case A_SdRefresh:   screen_show(S_Sd); break;
+        case A_SdDel:       sd_del_mode_set(!sd_del_mode); break;
+        case A_SdDelAsk:
+            if(sd_del_mode && sd_marked()) {
+                char buf[420];
+                int n = sd_marked(), len = snprintf(buf, sizeof(buf), "Delete %d file%s?\n", n, n == 1 ? "" : "s");
+                for(int i = 0, shown = 0; i < files.count && len < (int)sizeof(buf); i++) {
+                    if(!sd_mark[i])
+                        continue;
+                    if(++shown > 7) {
+                        len += snprintf(buf + len, sizeof(buf) - len, "\n... and %d more", n - 7);
+                        break;
+                    }
+                    len += snprintf(buf + len, sizeof(buf) - len, "\n%s", files.name[i]);
+                }
+                set_text(sd_del_text, buf);
+                show(sd_del_box, true);
+                lv_obj_move_foreground(sd_del_box);
+            }
+            break;
+        case A_SdDelYes:
+            show(sd_del_box, false);
+            sd_del_total = sd_marked();
+            sd_del_done = 0;
+            sd_del_next = 0;
+            break;
+        case A_SdDelNo:     show(sd_del_box, false); break;
         default:            break;
     }
 }
@@ -3131,13 +3223,75 @@ static void update_screen (void)
             break;
 
         case S_Sd:
-            if((files.done && files.seq != files_seq) || sd_dirty) {
+            if(files.done && files.seq != files_seq) {
                 files_seq = files.seq;
                 sd_dirty = false;
+                sd_del_mode_set(false);
                 sd_fill();
+            } else if(sd_dirty) {
+                sd_dirty = false;
+                if(files.done && files.count > 0)
+                    sd_recolor();
+            }
+
+            // delete the marked files one after the other, a job or an alarm stops it
+            if(sd_del_next >= 0) {
+                if(!idle || (mc.state & (STATE_ALARM | STATE_ESTOP))) {
+                    sd_del_next = -1;
+                    banner_show("Delete stopped", COL_RED2, 3000);
+                    screen_show(S_Sd);
+                } else {
+                    while(sd_del_next < files.count && !sd_mark[sd_del_next])
+                        sd_del_next++;
+                    if(sd_del_next < files.count) {
+                        if(link_free() > 0) {
+                            char cmd[80];
+                            snprintf(cmd, sizeof(cmd), "$FD=/%s", files.name[sd_del_next]);
+                            if(link_cmd(cmd)) {
+                                if(!strcmp(files.name[sd_del_next], sd_sel))
+                                    *sd_sel = '\0';
+                                sd_del_done++;
+                                sd_del_next++;
+                            }
+                        }
+                    } else if(link_idle()) {
+                        sd_del_next = -1;
+                        screen_show(S_Sd);      // new file list, back to the normal mode
+                    }
+                }
+            }
+
+            {
+                char buf[96];
+                int n = sd_marked();
+                if(files.count < 0)
+                    strcpy(buf, "No SD card");
+                else if(!files.done)
+                    strcpy(buf, "Loading...");
+                else if(files.count == 0)
+                    strcpy(buf, "No files");
+                else if(sd_del_next >= 0)
+                    snprintf(buf, sizeof(buf), "Deleting %d / %d...", sd_del_done, sd_del_total);
+                else if(sd_del_mode)
+                    snprintf(buf, sizeof(buf), n ? "%d file%s marked" : "Tap the files to delete", n, n == 1 ? "" : "s");
+                else
+                    strlcpy(buf, *sd_sel ? sd_sel : "Tap a file", sizeof(buf));
+                set_text(sd_msg, buf);
+
+                char del[24];
+                snprintf(del, sizeof(del), "Delete (%d)", n);
+                if(sd_del_mode)
+                    btn_set(b_sd_run, LV_SYMBOL_TRASH, del, COL_RED1, COL_RED2, A_SdDelAsk);
+                else
+                    btn_set(b_sd_run, LV_SYMBOL_OK, "Load", COL_GREEN1, COL_GREEN2, A_SdRun);
+                btn_set(b_sd_del, sd_del_mode ? LV_SYMBOL_CLOSE : LV_SYMBOL_TRASH, sd_del_mode ? "Cancel" : "Delete", 0, 0, A_SdDel);
+                btn_enable(b_sd_del, idle && files.count > 0 && sd_del_next < 0);
             }
             list_bar_sync(sd_list);
-            btn_enable(b_sd_run, idle && *sd_sel);
+            if(sd_del_mode)
+                btn_enable(b_sd_run, idle && sd_marked() > 0 && sd_del_next < 0);
+            else
+                btn_enable(b_sd_run, idle && *sd_sel);
             break;
 
         default:
