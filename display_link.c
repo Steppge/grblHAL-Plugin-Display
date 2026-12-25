@@ -126,6 +126,7 @@
 #include "grbl/spindle_control.h"
 #include "grbl/stream.h"
 #include "grbl/settings.h"
+#include "grbl/planner.h"
 
 #if SDCARD_ENABLE
 #include <strings.h>
@@ -381,7 +382,7 @@ static struct {
     float x, y, z, scale;
     bool absolute, laser, inch, z_seen;
     uint8_t motion;
-    float s;
+    float s, feed;
     // result
     bool any, any_z;
     float x0, y0, x1, y1, z0, z1;
@@ -401,6 +402,81 @@ static struct {
 #endif
 } pv;
 
+// Job time estimate, made in the bounds pass of the preview: the estimated time at the end of the file lines,
+// sampled every <step> lines (the step doubles when the table is full). During the job of the same file the
+// progress comes from the line being executed (Ln of the current planner block), weighted by these times,
+// instead of the read position: grblHAL reads up to the size of the planner buffer ahead, a small file is
+// read completely within seconds. The display corrects the time left with the real elapsed time.
+#define EST_TBL     256
+
+static struct {
+    bool valid, bad;
+    char name[64];
+    size_t bytes;           // file size, to recognise the file of the job
+    uint32_t line, step, n; // line being read (1 = first), table step, entries used
+    uint32_t cur;           // line executed during the job, 0 = not known yet
+    uint32_t cur_t0;        // ms tick when that line started
+    float t, total;         // estimated seconds so far, for the whole file
+    char prev;              // line end character before, CR LF counts as one line end (like fs_stream.c)
+    float tbl[EST_TBL];     // tbl[k]: estimated seconds at the end of line k * step
+} est;
+
+static void est_line_end (void)
+{
+    if(est.line % est.step == 0) {
+        uint32_t k = est.line / est.step;
+        while(k >= EST_TBL) {           // full: keep every second entry
+            for(uint32_t i = 0; i < EST_TBL / 2; i++)
+                est.tbl[i] = est.tbl[i * 2];
+            est.n = (est.n + 1) / 2;
+            est.step *= 2;
+            if(est.line % est.step) {
+                est.line++;
+                return;
+            }
+            k = est.line / est.step;
+        }
+        while(est.n < k) {              // lines skipped by N words: no time
+            est.tbl[est.n] = est.tbl[est.n - 1];
+            est.n++;
+        }
+        est.tbl[k] = est.t;
+        if(est.n <= k)
+            est.n = k + 1;
+    }
+    est.line++;
+}
+
+// estimated seconds of the lines before line <line>
+static float est_done (uint32_t line)
+{
+    if(line <= 1 || est.n == 0)
+        return 0.0f;
+
+    float f = (float)(line - 1) / est.step;
+    uint32_t i = (uint32_t)f;
+
+    if(i + 1 >= est.n)
+        return est.tbl[est.n - 1];
+
+    return est.tbl[i] + (est.tbl[i + 1] - est.tbl[i]) * (f - i);
+}
+
+// time of a move: feed moves at F, each axis not faster than its max rate; rapids at the max rates
+static void est_move (float dx, float dy, float dz, float len, bool rapid)
+{
+    float t = 0.0f, d[3] = { dx, dy, dz };
+
+    for(uint_fast8_t i = 0; i < 3; i++) {
+        if(settings.axis[i].max_rate > 0.0f)
+            t = fmaxf(t, fabsf(d[i]) / settings.axis[i].max_rate);
+    }
+    if(!rapid && pv.feed > 0.0f)
+        t = fmaxf(t, len / pv.feed);
+
+    est.t += t * 60.0f;
+}
+
 static void pv_reset_parser (void)
 {
     pv.x = pv.y = pv.z = 0.0f;
@@ -408,7 +484,7 @@ static void pv_reset_parser (void)
     pv.absolute = true;
     pv.laser = pv.inch = false;
     pv.motion = 0;
-    pv.s = 0.0f;
+    pv.s = pv.feed = 0.0f;
     pv.len = 0;
     pv.comment = false;
 #if DISPLAY_PREVIEW_3D
@@ -420,14 +496,17 @@ static void pv_reset_parser (void)
 
 static void pv_stop (int result)
 {
-    char body[16];
+    char body[32];
 
     if(pv.file)
         vfs_close(pv.file);
     pv.file = NULL;
     pv.phase = Pv_Off;
 
-    snprintf(body, sizeof(body), "PE,%d", result);
+    if(result >= 0 && est.valid)    // with the estimated job time in seconds
+        snprintf(body, sizeof(body), "PE,%d,%lu", result, (unsigned long)(est.total + 0.5f));
+    else
+        snprintf(body, sizeof(body), "PE,%d", result);
     send_line(body);
 }
 
@@ -564,8 +643,8 @@ static bool pv_number (char **p, float *v)
 static void pv_execute (void)
 {
     char *p = pv.line;
-    float x = pv.x, y = pv.y, z = pv.z, i = 0.0f, j = 0.0f, f = pv.inch ? 25.4f : 1.0f;
-    bool has_xy = false, has_z = false;
+    float x = pv.x, y = pv.y, z = pv.z, i = 0.0f, j = 0.0f, f = pv.inch ? 25.4f : 1.0f, dwell_p = 0.0f;
+    bool has_xy = false, has_z = false, dwell = false;
 
     if(*p == '[' || *p == '#' || *p == 'O')     // expressions, parameters and subroutines are not followed
         return;
@@ -581,6 +660,7 @@ static void pv_execute (void)
             case 'G':
                 switch((int)(v * 10.0f + 0.5f)) {
                     case 0: case 10: case 20: case 30: pv.motion = (uint8_t)v; break;
+                    case 40: dwell = true; break;
                     case 200: pv.inch = true; f = 25.4f; break;
                     case 210: pv.inch = false; f = 1.0f; break;
                     case 900: pv.absolute = true; break;
@@ -594,6 +674,16 @@ static void pv_execute (void)
                     pv.laser = false;
                 break;
             case 'S': pv.s = v; break;
+            case 'F': pv.feed = v * f; break;
+            case 'P': dwell_p = v; break;
+            case 'N':
+                if(pv.phase == Pv_Bounds && v >= 0.0f) {
+                    if((uint32_t)v < est.line)
+                        est.bad = true;     // numbers going back: no estimate
+                    else
+                        est.line = (uint32_t)v;
+                }
+                break;
             case 'X': x = pv.absolute ? v * f : pv.x + v * f; has_xy = true; break;
             case 'Y': y = pv.absolute ? v * f : pv.y + v * f; has_xy = true; break;
             case 'Z': z = pv.absolute ? v * f : pv.z + v * f; has_z = true; pv.z_seen = true; break;
@@ -615,6 +705,23 @@ static void pv_execute (void)
             if(z > pv.z1) pv.z1 = z;
         }
     }
+    if(pv.phase == Pv_Bounds) {
+        if(dwell)
+            est.t += dwell_p;           // seconds
+        else if(has_xy || has_z) {
+            float dx = x - pv.x, dy = y - pv.y, dz = z - pv.z, len = sqrtf(dx * dx + dy * dy + dz * dz);
+            if((pv.motion == 2 || pv.motion == 3) && has_xy) {
+                float cx = pv.x + i, cy = pv.y + j, r = hypotf(i, j);
+                float a0 = atan2f(pv.y - cy, pv.x - cx), a1 = atan2f(y - cy, x - cx);
+                if(pv.motion == 2 && a1 >= a0) a1 -= 2.0f * M_PI;
+                if(pv.motion == 3 && a1 <= a0) a1 += 2.0f * M_PI;
+                float arc = r * fabsf(a1 - a0);
+                len = sqrtf(arc * arc + dz * dz);
+            }
+            est_move(dx, dy, dz, len, pv.motion == 0);
+        }
+    }
+
     float za = pv.z;
     pv.z = z;
 
@@ -657,16 +764,20 @@ static void pv_execute (void)
 static void pv_char (char c)
 {
     if(c == '\n' || c == '\r') {
+        bool second = est.prev && c != est.prev;    // LF of CR LF (or CR of LF CR)
+        est.prev = second ? 0 : c;
         pv.line[pv.len] = '\0';
         if(pv.len)
             pv_execute();
         pv.len = 0;
+        if(!second && pv.phase == Pv_Bounds)
+            est_line_end();
 #if DISPLAY_PREVIEW_3D
         if(pv.comment)
             pv_comment();
 #endif
         pv.comment = false;
-    } else if(c == ';' || c == '(') {
+    } else if((est.prev = 0), c == ';' || c == '(') {
         pv.comment = true;              // ';': rest of the line
 #if DISPLAY_PREVIEW_3D
         pv.cmt_len = 0;
@@ -703,6 +814,15 @@ static void pv_start (const char *name)
     }
 
     pv.any = pv.any_z = false;
+    est.valid = est.bad = false;
+    strlcpy(est.name, name, sizeof(est.name));
+    est.bytes = 0;
+    est.line = 1;
+    est.step = 1;
+    est.n = 1;
+    est.tbl[0] = 0.0f;
+    est.t = 0.0f;
+    est.prev = 0;
 #if DISPLAY_PREVIEW_3D
     memset(pv.tool_d, 0, sizeof(pv.tool_d));
     pv.tools = 0;
@@ -776,6 +896,8 @@ static void pv_poll (sys_state_t state)
         for(size_t k = 0; k < n; k++)
             pv_char(buf[k]);
         total += n;
+        if(pv.phase == Pv_Bounds)
+            est.bytes += n;
     }
 
     if(n > 0)
@@ -784,6 +906,9 @@ static void pv_poll (sys_state_t state)
     pv_char('\n');
 
     if(pv.phase == Pv_Bounds) {
+        est.total = est.t;
+        est.valid = !est.bad && est.total > 0.0f;
+        est.cur = 0;
         if(!pv.any) {
             pv_stop(0);     // nothing is burned/cut
             return;
@@ -1381,9 +1506,29 @@ static void send_status (sys_state_t state)
     stream_job_t *job;
     if((job = stream_get_job_info()) && job->size) {
         pct = (int)((uint64_t)job->pos * 1000 / job->size);
+        // file of the last preview: progress from the line being executed, weighted by the estimated times
+        const char *jn = *job->name == '/' ? job->name + 1 : job->name, *pn = *est.name == '/' ? est.name + 1 : est.name;
+        if(est.valid && est.bytes == job->size && !strcmp(jn, pn)) {
+            plan_block_t *block = plan_get_current_block();
+            uint32_t now = hal.get_elapsed_ticks();
+            if(block && block->line_number > 0 && (uint32_t)block->line_number != est.cur) {
+                est.cur = (uint32_t)block->line_number;
+                est.cur_t0 = now;
+            }
+            if(est.cur) {
+                // within the line: its share by the time it runs already (at most 95 %, a slow line waits)
+                float done = est_done(est.cur), dur = est_done(est.cur + 1) - done;
+                if(dur > 0.0f && state == STATE_CYCLE)
+                    done += dur * fminf(0.95f, (now - est.cur_t0) / 1000.0f / dur);
+                pct = (int)(done * 1000.0f / est.total);
+                pct = pct < 0 ? 0 : (pct > 999 ? 999 : pct);
+            } else
+                pct = 0;
+        }
         flags |= DL_FLAG_SD_JOB;
         sd_job_seen = hal.get_elapsed_ticks();
-    }
+    } else
+        est.cur = 0;
 #endif
 
     snprintf(body, sizeof(body), "DS,%u,%X,%u,%X,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.0f,%.0f,%u,%u,%u,%d,%u,%u",
