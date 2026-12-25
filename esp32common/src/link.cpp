@@ -318,7 +318,10 @@ static void handle_line (char *line)
 #endif
     } else if(!strncmp(line, "PE,", 3)) {
         if(preview.loading) {
-            preview.valid = atoi(line + 3) > 0 && preview.w;
+            char *p;
+            long result = strtol(line + 3, &p, 10);
+            preview.est_secs = *p == ',' ? strtoul(p + 1, NULL, 10) : 0;    // older plugins send no estimate
+            preview.valid = result > 0 && preview.w;
 #if PREVIEW_3D
             preview.has_depth = preview.valid && preview.has_z && preview.hw;
 #endif
@@ -359,6 +362,7 @@ void link_preview (const char *name)
 
     preview.valid = false;
     preview.w = preview.h = 0;
+    preview.est_secs = 0;
 #if PREVIEW_3D
     preview.has_depth = false;
     preview.hw = preview.hh = 0;

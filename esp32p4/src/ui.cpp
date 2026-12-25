@@ -2833,6 +2833,27 @@ static void duration (char *buf, size_t size, uint32_t secs, bool hours)
         snprintf(buf, size, "%lu:%02lu", (unsigned long)(secs / 60), (unsigned long)(secs % 60));
 }
 
+static uint32_t prog_t = 0;             // last update of the progress line
+static bool prog_job_reset = true;      // no job shown: the next job line comes at once
+
+// estimated job time of a file from its preview, 0 = unknown (no preview of that file, older controller plugin)
+static uint32_t est_secs (const char *name)
+{
+    if(*name == '/')
+        name++;
+    const char *pn = *preview.name == '/' ? preview.name + 1 : preview.name;
+
+    return !preview.loading && *name && !strcmp(name, pn) ? preview.est_secs : 0;
+}
+
+static void est_text (char *buf, size_t size, uint32_t secs)
+{
+    char d[12];
+
+    duration(d, sizeof(d), secs, secs >= 3600);
+    snprintf(buf, size, "approx. %s", d);
+}
+
 static void update_main (void)
 {
     char buf[96];
@@ -2884,15 +2905,29 @@ static void update_main (void)
         snprintf(buf, sizeof(buf), "%u %%", mc.ov_spindle);
         set_text(ovr_val[1], buf);
 
+        // progress bar and job line once a second (at once when the job starts)
+        bool due = prog_job_reset || millis() - prog_t >= 1000;
+        prog_job_reset = false;
+        if(due)
+            prog_t = millis();
+
         bool sd = mc.pct >= 0;
         show(prog_track, sd);
         if(sd) {
             int w = (SIDE_W - 36) * mc.pct / 1000;
-            if(lv_obj_get_style_width(prog_fill, 0) != w)
+            if(due && lv_obj_get_style_width(prog_fill, 0) != w)
                 lv_obj_set_width(prog_fill, w);
-            if(mc.pct >= 20 && job_secs >= 10) {
-                // elapsed of the estimated total, and when it ends (or the time left without a clock)
-                uint32_t left = (uint32_t)((uint64_t)job_secs * (1000 - mc.pct) / mc.pct);
+            uint32_t est = est_secs(mc.job);
+            if((mc.pct >= 20 && job_secs >= 10) || (est && job_secs >= 2)) {
+                // elapsed of the estimated total, and when it ends (or the time left without a clock).
+                // With the estimate of the controller: up to 5 % its time left, from 5 to 20 % moving over to
+                // the time left from the real speed, which alone counts from 20 %.
+                uint32_t left = mc.pct >= 20 ? (uint32_t)((uint64_t)job_secs * (1000 - mc.pct) / mc.pct) : 0;
+                if(est) {
+                    uint32_t left_est = (uint32_t)((uint64_t)est * (1000 - mc.pct) / 1000);
+                    float w = mc.pct <= 50 ? 0.0f : (mc.pct >= 200 ? 1.0f : (mc.pct - 50) / 150.0f);
+                    left = (uint32_t)(left_est * (1.0f - w) + left * w);
+                }
                 char el[12], tot[12], end[16];
                 bool h = job_secs + left >= 3600;
                 duration(el, sizeof(el), job_secs, h);
@@ -2910,9 +2945,11 @@ static void update_main (void)
                 snprintf(buf, sizeof(buf), "%d %%    %lu:%02lu elapsed", mc.pct / 10, job_secs / 60, job_secs % 60);
         } else
             snprintf(buf, sizeof(buf), "Job    %lu:%02lu elapsed", job_secs / 60, job_secs % 60);
-        set_text(lbl_pct, buf);
+        if(due)
+            set_text(lbl_pct, buf);
         set_text(map_name, sd ? mc.job : "");
     } else {
+        prog_job_reset = true;
         for(int i = 0; i < N_VAL(step_val); i++)
             btn_set(b_step_main[i], NULL, lv_label_get_text(b_step_main[i]->text), i == cfg.step ? COL_GREEN1 : 0,
                      i == cfg.step ? COL_GREEN2 : 0, A_Step0 + i);
@@ -2946,7 +2983,15 @@ static void update_main (void)
     set_text(b_view->icon, pv ? LV_SYMBOL_GPS : LV_SYMBOL_IMAGE);
 #endif
     if(!job_mode)
-        set_text(map_name, pv ? preview.name : (preview.loading ? "Loading preview..." : (*sd_sel ? sd_sel : "")));
+    {
+        if(pv && est_secs(preview.name)) {
+            char e[24];
+            est_text(e, sizeof(e), est_secs(preview.name));
+            snprintf(buf, sizeof(buf), "%s    %s", preview.name, e);
+        } else
+            strlcpy(buf, pv ? preview.name : (preview.loading ? "Loading preview..." : (*sd_sel ? sd_sel : "")), sizeof(buf));
+        set_text(map_name, buf);
+    }
 
 #if PREVIEW_3D
     // 3D view: the tool is part of the image, a move draws it anew (at the redraw interval)
@@ -3274,7 +3319,11 @@ static void update_screen (void)
                     snprintf(buf, sizeof(buf), "Deleting %d / %d...", sd_del_done, sd_del_total);
                 else if(sd_del_mode)
                     snprintf(buf, sizeof(buf), n ? "%d file%s marked" : "Tap the files to delete", n, n == 1 ? "" : "s");
-                else
+                else if(*sd_sel && est_secs(sd_sel)) {
+                    char e[24];
+                    est_text(e, sizeof(e), est_secs(sd_sel));
+                    snprintf(buf, sizeof(buf), "%s\n%s", sd_sel, e);
+                } else
                     strlcpy(buf, *sd_sel ? sd_sel : "Tap a file", sizeof(buf));
                 set_text(sd_msg, buf);
 

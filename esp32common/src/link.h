@@ -123,6 +123,7 @@ struct preview_t {
     uint8_t depth[PREVIEW_W_MAX / 2 * PREVIEW_H_MAX];
 #endif
     uint16_t w, h;          // bitmap size, row 0 = top (y1)
+    uint32_t est_secs;      // estimated job time from the controller (PE), 0 = unknown
     uint16_t seq;           // counts completed previews
     uint8_t bits[PREVIEW_W_MAX / 8 * PREVIEW_H_MAX];
 };
