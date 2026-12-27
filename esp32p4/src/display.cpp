@@ -32,6 +32,8 @@
 #define BUF_LINES_PSRAM  120    // fallback when the internal RAM is short
 #define FB_BYTES        (LCD_W * LCD_H * 2)
 #define RESYNC_GAP_MS   1000    // at most one automatic resync per second
+#define RESYNC_TRIES       3    // then the display restarts (it would stay black)
+#define FLUSH_MS         200    // a strip not copied after this time is lost (normally below 1 ms)
 
 static esp_lcd_panel_handle_t panel = NULL;
 static esp_lcd_dsi_bus_handle_t bus = NULL;
@@ -40,6 +42,9 @@ static uint8_t backlight = 0;           // percent, restored after a resync
 static esp_lcd_dpi_panel_config_t dpi = {};
 static lv_display_t *disp_lv = NULL;
 static volatile bool underrun = false;
+static SemaphoreHandle_t flush_sem = NULL;
+static volatile bool flush_busy = false;    // a strip is being copied
+static bool flush_lost = false;             // its end never came: picture incomplete, video output to be restarted
 // Counters since power-on: in RAM that a software reset, a crash or a watchdog leaves alone, so after an
 // unexpected restart "status" still shows what happened before it (a magic marks valid values).
 #define KEEP_MAGIC 0x50344B31u
@@ -159,10 +164,28 @@ static const struct {
 // The strip has been copied into the frame buffer: LVGL may draw into it again
 static bool IRAM_ATTR trans_done (esp_lcd_panel_handle_t p, esp_lcd_dpi_panel_event_data_t *e, void *ctx)
 {
-    tr.step[2] = 3;
-    lv_display_flush_ready((lv_display_t *)ctx);
+    BaseType_t woken = pdFALSE;
 
-    return false;
+    tr.step[2] = 3;
+    flush_busy = false;
+    lv_display_flush_ready((lv_display_t *)ctx);
+    xSemaphoreGiveFromISR(flush_sem, &woken);
+
+    return woken == pdTRUE;
+}
+
+// LVGL waits here for the strip; its own wait has no end
+static void flush_wait (lv_display_t *disp)
+{
+    uint32_t t0 = millis(), t;
+
+    while(flush_busy && (t = millis() - t0) < FLUSH_MS)
+        xSemaphoreTake(flush_sem, pdMS_TO_TICKS(FLUSH_MS - t) + 1);
+    if(flush_busy) {
+        flush_busy = false;
+        flush_lost = true;
+        trace("flush lost");
+    }
 }
 
 static uint32_t flushed_px = 0;         // pixels copied into the frame buffer, for display_report()
@@ -181,8 +204,11 @@ static void flush (lv_display_t *disp, const lv_area_t *a, uint8_t *px)
             trace("redraw %u kpx", (unsigned)(frame_px / 1000));
         frame_px = 0;
     }
-    if(panel == NULL || esp_lcd_panel_draw_bitmap(panel, a->x1, a->y1, a->x2 + 1, a->y2 + 1, px) != ESP_OK)
+    flush_busy = true;
+    if(panel == NULL || esp_lcd_panel_draw_bitmap(panel, a->x1, a->y1, a->x2 + 1, a->y2 + 1, px) != ESP_OK) {
+        flush_busy = false;
         lv_display_flush_ready(disp);
+    }
     tr.step[2] = tr.step[2] == 1 ? 2 : tr.step[2];
 }
 
@@ -245,6 +271,19 @@ static esp_err_t dpi_start (const uint8_t *keep)
     return e;
 }
 
+static void video_end (void)
+{
+    if(panel)
+        esp_lcd_panel_del(panel);
+    panel = NULL;
+    if(io)
+        esp_lcd_panel_io_del(io);
+    io = NULL;
+    if(bus)
+        esp_lcd_del_dsi_bus(bus);
+    bus = NULL;
+}
+
 // Everything as after a start (panel reset, DSI bus, init commands, video), the picture is kept: copied out of
 // the old frame buffer and into the new one before the video starts, so no full redraw follows (a full redraw
 // is just the load that causes an underrun). LVGL waits for the last flush at the end of each refresh, so from
@@ -266,20 +305,26 @@ bool display_resync (void)
 
     uint8_t bl = backlight;
     ledcWrite(PIN_LCD_BL, 0);
-    esp_lcd_panel_del(panel);
-    panel = NULL;
-    esp_lcd_panel_io_del(io);
-    io = NULL;
-    esp_lcd_del_dsi_bus(bus);
-    bus = NULL;
 
-    esp_err_t e = link_start();
-    if(e == ESP_OK)
-        e = dpi_start(keep);
+    esp_err_t e = ESP_FAIL;
+    for(int i = 0; i < RESYNC_TRIES && e != ESP_OK; i++) {
+        video_end();
+        e = link_start();
+        if(e == ESP_OK)
+            e = dpi_start(keep);
+        if(e != ESP_OK) {
+            Serial.printf("display: resync failed (%s)\n", esp_err_to_name(e));
+            delay(50);
+        }
+    }
+    if(e != ESP_OK) {           // no picture any more
+        trace("resync failed");
+        Serial.println("display: restarting");
+        Serial.flush();
+        ESP.restart();
+    }
     display_backlight(bl);
-    if(e != ESP_OK)
-        Serial.printf("display: resync failed (%s)\n", esp_err_to_name(e));
-    else if(keep == NULL) {     // nothing kept: draw everything again
+    if(keep == NULL || flush_lost) {    // nothing kept, or strips are missing: draw everything again
         lv_obj_invalidate(lv_screen_active());
         lv_obj_invalidate(lv_layer_top());
     }
@@ -303,6 +348,13 @@ void display_poll (void)
             clock_kept.rtc_us = (int64_t)esp_rtc_get_time_us();
             clock_kept.magic = CLOCK_MAGIC;
         }
+    }
+
+    if(flush_lost && millis() - last >= RESYNC_GAP_MS) {
+        last = millis();
+        display_resync();
+        flush_lost = underrun = false;
+        return;
     }
 
     if(!underrun)
@@ -495,8 +547,13 @@ lv_display_t *display_begin (void)
     }
     esp_rom_install_channel_putc(1, rom_putc);
 
+    if((flush_sem = xSemaphoreCreateBinary()) == NULL) {
+        Serial.println("display: no memory");
+        return NULL;
+    }
     lv_display_t *disp = lv_display_create(LCD_W, LCD_H);
     lv_display_set_flush_cb(disp, flush);
+    lv_display_set_flush_wait_cb(disp, flush_wait);
     lv_display_set_buffers(disp, buf1, buf2, buf_size, LV_DISPLAY_RENDER_MODE_PARTIAL);
     disp_lv = disp;
 

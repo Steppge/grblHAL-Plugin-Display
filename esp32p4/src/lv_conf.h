@@ -20,6 +20,9 @@
 #define LV_USE_LOG              0
 #define LV_USE_ASSERT_NULL      1
 #define LV_USE_ASSERT_MALLOC    1
+// the default stops for ever: a crash instead, with a core dump and a restart
+#define LV_ASSERT_HANDLER_INCLUDE <stdlib.h>
+#define LV_ASSERT_HANDLER       abort();
 
 #define LV_FONT_MONTSERRAT_14   1
 #define LV_FONT_MONTSERRAT_16   1

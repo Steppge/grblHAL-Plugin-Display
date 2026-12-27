@@ -63,7 +63,8 @@ enum action_t {
     A_ScrWifi, A_WifiToggle, A_WifiSave, A_WifiScan, A_WebMode, A_FwOk, A_FwCancel,
     A_GpChange, A_GpCancel, A_GpDefaults, A_GpPair, A_GpForget, A_Mode,
     A_ScrGoto, A_GField, A_GKey, A_GDel, A_GClr, A_GOrder, A_GMach, A_GGo,
-    A_ToolDn, A_ToolUp, A_ToolXDir, A_ToolYDir, A_ToolOn, A_XY0Mode, A_XY0Go
+    A_ToolDn, A_ToolUp, A_ToolXDir, A_ToolYDir, A_ToolOn, A_XY0Mode, A_XY0Go,
+    A_MachMode, A_StartYes, A_StartNo
 };
 
 enum screen_t { S_Main, S_Zoom, S_Menu, S_Move, S_Probe, S_Laser, S_Sd, S_SetGroups, S_SetList, S_SetEdit, S_Gamepad, S_Wifi,
@@ -122,12 +123,15 @@ static lv_obj_t *corner_dot, *dro_rname[3][3], *dro_rval[3][3];    // right side
 // cutter card: diameter, side of the edge per axis (minus: the work zero is on the + side of the tool,
 // e.g. touching the right/back edge with +X to the left), on: X0/Y0 set the axis to -/+ radius
 static float tool_d = 6.0f;
+static float tool_d_user = 6.0f;        // set by hand: only this one is stored, not the one of each file
 static uint8_t tool_neg = 3;            // bit 0: X minus, bit 1: Y minus (stored)
 static bool tool_on = false;            // not stored: off after every start
 static lv_obj_t *tool_card, *tool_val;
 static ui_btn_t *b_tool_dir[2], *b_tool_on;
+static ui_btn_t *b_mach_mode;           // jog card: laser or CNC mode ($32), hold to change
+static lv_obj_t *start_box, *start_text;    // main screen: START although the content does not fit the file type
 static ui_btn_t *b_xy0_mode, *b_xy0_go;  // jog card: X0 Y0 of G54 or of the machine (goto_mach)
-static lv_obj_t *jog_box, *ovr_box, *ovr_val[2];
+static lv_obj_t *jog_box, *ovr_box, *ovr_val[2], *ovr_name_lbl[2];
 static ui_btn_t *b_step_main[5];
 static int map_ox = 6, map_oy = 6;     // canvas position in the map card
 static bool view_preview = false;       // map card shows the G-code preview instead of the machine area
@@ -144,6 +148,13 @@ static uint16_t *zoom_buf = NULL, *zoom_back = NULL;
 static map_view_t zoom_v;
 static bool stop_req = false;
 static uint32_t stop_at = 0;            // time of the STOP tap
+#define ABORT_LOCK_MS       700         // STOP turns into ABORT: a second tap right away does not abort the job
+static uint32_t hold_done_at = 0;       // the hold came to a stop
+
+static bool abort_ready (void)
+{
+    return millis() - hold_done_at >= ABORT_LOCK_MS;
+}
 
 // move, probe, laser, sd
 static lv_obj_t *move_pos, *move_step_lbl;
@@ -249,7 +260,14 @@ static int job_pct0 = 0;                // progress when it was first seen (0 fo
 static uint32_t job_t0 = 0, job_secs = 0, last_map = 0, last_state = STATE_IDLE;
 static char msg[64] = "";
 
-static enum { P_Off, P_Start, P_Busy, P_Done } probe_seq = P_Off;
+// two passes: with the set feed, back up, then slowly for the exact height (Z0 is set where the axis stops,
+// a bit below the contact: 0.05 mm at 300 mm/min, below 0.001 mm at 25)
+#define PROBE_SLOW_FEED     25      // mm/min
+#define PROBE_BACK          1.5f    // up between the passes (mm)
+#define PROBE_SLOW_DIST     1.0f    // the second pass ends at most this far below the first contact
+static enum { P_Off, P_Start, P_Busy, P_Back, P_Done } probe_seq = P_Off;
+static bool probe_slow = false;     // second pass
+static float probe_z = 0.0f, probe_low = 0.0f;  // first contact and lowest target of the second pass (work Z)
 static uint32_t probe_t0;
 static uint16_t probe_stops, probe_refused, probe_err;  // counters at the start, a change ends the sequence
 
@@ -1140,15 +1158,17 @@ static void build_main (lv_obj_t *s)
     btn(jog_box, 156, 158, 70, 70, 14, NULL, "Z-", COL_PWR1, COL_PWR2, A_JogZm);
     // go to X0 Y0 (hold), Z stays; G54 / machine zero like Go to
     b_xy0_mode = btn(jog_box, 236, 8, 76, 70, 14, NULL, "", 0, 0, A_XY0Mode);
-    b_xy0_go = btn(jog_box, 236, 83, 76, 145, 14, LV_SYMBOL_GPS, "XY0", COL_GREEN1, COL_GREEN2, A_None, A_XY0Go, 600);
+    b_xy0_go = btn(jog_box, 236, 83, 76, 70, 14, NULL, "XY0", COL_GREEN1, COL_GREEN2, A_None, A_XY0Go, 600);
+    b_mach_mode = btn(jog_box, 236, 158, 76, 70, 14, NULL, "", 0, 0, A_None, A_MachMode, 600);
     for(int i = 0; i < N_VAL(step_val); i++)
         b_step_main[i] = btn(jog_box, 320, 8 + i * 45, 104, 40, 10, NULL, step_names[i], 0, 0, A_Step0 + i);
 
-    static const char *ovr_name[2] = { "Feed", "Power" };
+    static const char *ovr_name[2] = { "Feed", "Power" };     // "Spindle" without the laser mode: update_main()
     for(int i = 0; i < 2; i++) {
         int y = 10 + i * 76;
         uint32_t c1 = i ? COL_PWR1 : COL_FEED1, c2 = i ? COL_PWR2 : COL_FEED2;
         lv_obj_t *l = label(ovr_box, &lv_font_montserrat_20, COL_MUTED, ovr_name[i]);
+        ovr_name_lbl[i] = l;
         lv_obj_set_pos(l, 18, y + 14);
         btn(ovr_box, 112, y, 72, 52, 12, LV_SYMBOL_MINUS, NULL, c1, c2, i ? A_PwrDn : A_FeedDn, i ? A_PwrReset : A_FeedReset);
         ovr_val[i] = label(ovr_box, &lv_font_montserrat_32, COL_TEXT, "100 %");
@@ -1173,6 +1193,20 @@ static void build_main (lv_obj_t *s)
     // fixed button row, buttons that cannot be used are greyed but never rearranged
     for(int k = 0; k < ROW_N; k++)
         row[k] = btn(s, 12 + k * 126, ROW_Y, 118, ROW_H, 18, NULL, NULL, 0, 0, A_None);
+
+    // question before START when the content does not look like the file type
+    start_box = box(s, 0, 0, SCR_W, SCR_H);
+    lv_obj_set_style_bg_color(start_box, C(COL_BG2), 0);
+    lv_obj_set_style_bg_opa(start_box, 235, 0);
+    lv_obj_add_flag(start_box, LV_OBJ_FLAG_CLICKABLE);      // nothing below reacts meanwhile
+    lv_obj_t *card = glass(start_box, 212, 130, 600, 340, 18);
+    start_text = label(card, &lv_font_montserrat_20, COL_TEXT, "");
+    lv_label_set_long_mode(start_text, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(start_text, 544);
+    lv_obj_set_pos(start_text, 28, 24);
+    btn(card, 28, 244, 260, 72, 16, LV_SYMBOL_PLAY, "Start", COL_RED1, COL_RED2, A_StartYes);
+    btn(card, 312, 244, 260, 72, 16, LV_SYMBOL_CLOSE, "Cancel", 0, 0, A_StartNo);
+    show(start_box, false);
 }
 
 static void build_zoom (lv_obj_t *s)
@@ -2229,8 +2263,7 @@ static void sd_fill (void)
             if(sd_del_mode)
                 sd_mark[i] = !sd_mark[i];
             else {
-                strlcpy(sd_sel, files.name[i], sizeof(sd_sel));
-                link_preview(sd_sel);
+                ui_select_file(files.name[i]);
             }
             sd_dirty = true;
         }, LV_EVENT_CLICKED, (void *)(intptr_t)i);
@@ -2248,9 +2281,109 @@ static void sd_fill (void)
 // Actions
 // ------------------------------------------------------------------------
 
+// Laser or CNC mode of the controller ($32): .gcode/.gc files select the laser mode, .nc files the CNC mode,
+// other types leave it. In the CNC mode the output stays on in rapids and at standstill, in the laser mode the
+// spindle goes off in rapids: START needs the mode of the file.
+#define MODE_CNC        0
+#define MODE_LASER      1
+#define MODE_WAIT_MS 5000           // no confirmation for this long after $32: given up
+static int mode_want = -1;          // to be set, -1 = nothing
+static bool mode_sent = false;
+static uint32_t mode_at = 0;        // time of the request
+static uint16_t mode_refused, mode_err;
+
+static int file_mode (const char *name)
+{
+    const char *ext = strrchr(name, '.');
+
+    if(ext == NULL)
+        return -1;
+    if(!strcasecmp(ext, ".nc"))
+        return MODE_CNC;
+    return !strcasecmp(ext, ".gcode") || !strcasecmp(ext, ".gc") ? MODE_LASER : -1;
+}
+
+static void mode_request (int mode)
+{
+    mode_want = mode;
+    mode_sent = false;
+}
+
+// the controller has confirmed the mode the selected file needs
+static bool mode_ok (void)
+{
+    int m = file_mode(sd_sel);
+
+    return m < 0 || (mode_want < 0 && mc.mode == m);
+}
+
+// what does not fit the file type in the content, NULL = nothing. Milling files cut below Z0 or at several
+// depths, laser files do not.
+static const char *content_warning (void)
+{
+    int m = file_mode(sd_sel);
+
+    if(m < 0)
+        return NULL;
+    const char *pn = *preview.name == '/' ? preview.name + 1 : preview.name;
+    if(preview.loading || !preview.valid || strcmp(pn, *sd_sel == '/' ? sd_sel + 1 : sd_sel))
+        return "The content of this file is not checked (no preview).";
+
+    bool mill = preview.has_z && (preview.z0 < -0.02f || preview.z1 - preview.z0 > 0.05f);
+    if(m == MODE_CNC && !mill)
+        return "This .nc file has no cutting depth. If it is a laser file, the beam can stay on in rapids and at standstill.";
+    if(m == MODE_LASER && mill)
+        return "This laser file has cutting depths like a milling file. In the laser mode the spindle goes off in rapids.";
+    return NULL;
+}
+
+// web interface: it cannot ask, so only a file that fits
+bool ui_start_ok (void)
+{
+    return mode_ok() && content_warning() == NULL;
+}
+
+static void mode_poll (void)
+{
+    if(mode_want < 0)
+        return;
+
+    if(!mode_sent) {
+        // only at standstill with the output off, after the commands before it; waits until then
+        if(!mc.online || mc.state != STATE_IDLE || (mc.flags & (DL_FLAG_SD_JOB | DL_FLAG_SPINDLE_ON | DL_FLAG_LASER_TEST)) ||
+            probe_seq != P_Off || !link_idle())
+            return;
+        if(mc.mode == mode_want && millis() - mode_at > 500) {     // nothing to do (and no older change under way)
+            mode_want = -1;
+            return;
+        }
+        char cmd[16];
+        snprintf(cmd, sizeof(cmd), "$32=%d", mode_want);
+        mode_refused = mc.refused_seq;
+        mode_err = mc.err_seq;
+        if(link_cmd(cmd)) {
+            mode_sent = true;
+            mode_at = millis();
+        }
+        return;
+    }
+
+    if(mc.online && link_idle() && mc.mode == mode_want) {
+        if(mode_want == MODE_CNC)
+            banner_show("CNC mode  -  laser unplugged?", COL_ORANGE2, 4000);
+        else
+            banner_show("Laser mode", COL_GREEN2, 2500);
+        mode_want = -1;
+    } else if(mc.refused_seq != mode_refused || mc.err_seq != mode_err || millis() - mode_at > MODE_WAIT_MS) {
+        banner_show("Laser/CNC mode not changed", COL_RED2, 5000);
+        mode_want = -1;
+    }
+}
+
 // also used by the web interface
 void ui_select_file (const char *name)
 {
+    mode_request(file_mode(name));
     strlcpy(sd_sel, name, sizeof(sd_sel));
     link_preview(sd_sel);
     sd_dirty = true;
@@ -2285,8 +2418,8 @@ static void save_poll (void)
         prefs.putUChar("gorder", goto_order);
     if(prefs.getBool("gmach", false) != goto_mach)
         prefs.putBool("gmach", goto_mach);
-    if(prefs.getFloat("tool_d", 6.0f) != tool_d)
-        prefs.putFloat("tool_d", tool_d);
+    if(prefs.getFloat("tool_d", 6.0f) != tool_d_user)
+        prefs.putFloat("tool_d", tool_d_user);
     if(prefs.getUChar("tool_neg", 3) != tool_neg)
         prefs.putUChar("tool_neg", tool_neg);
 }
@@ -2385,6 +2518,7 @@ static void probe_start (void)
         return;
     }
     probe_seq = P_Start;
+    probe_slow = probe_feed_val[cfg.probe_feed] <= PROBE_SLOW_FEED;     // slow already: one pass
     probe_t0 = millis();
     probe_stops = link_stops;
     probe_refused = mc.refused_seq;
@@ -2392,15 +2526,22 @@ static void probe_start (void)
     strcpy(msg, "Probing...");
 }
 
-// G38.2 has been sent: wait until it has run, then set Z0 (plate thickness) and retract
+// end of the sequence: the main screen is shown meanwhile, so also as a banner
+static void probe_end (const char *text, bool ok)
+{
+    probe_seq = P_Off;
+    strlcpy(msg, text, sizeof(msg));
+    banner_show(text, ok ? COL_GREEN2 : COL_ORANGE2, ok ? 2500 : 5000);
+}
+
+// G38.2 has been sent: wait until it has run, the second pass, then set Z0 (plate thickness) and retract
 static void probe_poll (void)
 {
     if(probe_seq == P_Off)
         return;
 
     if(mc.state & (STATE_ALARM | STATE_ESTOP)) {
-        probe_seq = P_Off;
-        strcpy(msg, "Probe failed (alarm)");
+        probe_end("Probe failed (alarm)", false);
         return;
     }
 
@@ -2408,10 +2549,7 @@ static void probe_poll (void)
     // (the "last probe made contact" flag may still be the one of an earlier probe)
     if(!mc.online || link_stops != probe_stops || mc.refused_seq != probe_refused || mc.err_seq != probe_err ||
         (mc.flags & DL_FLAG_SD_JOB)) {
-        probe_seq = P_Off;
-        strcpy(msg, link_stops != probe_stops ? "Probe stopped, check Z0" : "Probe ended by an error, check Z0");
-        if(link_stops != probe_stops)       // the main screen is shown meanwhile
-            banner_show(msg, COL_ORANGE2, 4000);
+        probe_end(link_stops != probe_stops ? "Probe stopped, check Z0" : "Probe ended by an error, check Z0", false);
         return;
     }
 
@@ -2422,14 +2560,25 @@ static void probe_poll (void)
                     probe_seq = P_Busy;
             }
             else if(link_idle() && millis() - probe_t0 > 1500) {
-                probe_seq = P_Off;
-                strcpy(msg, "Probe command rejected");
+                probe_end("Probe command rejected", false);
             }
             break;
 
         case P_Busy:
             if(mc.state == STATE_IDLE) {
-                if(mc.flags & DL_FLAG_PROBE_OK) {
+                if((mc.flags & DL_FLAG_PROBE_OK) && !probe_slow) {
+                    probe_z = mc.wpos[2];
+                    probe_low = probe_z - PROBE_SLOW_DIST;
+                    if(mc.env_valid)        // not below the end of the axis
+                        probe_low = max(probe_low, probe_z - max(mc.mpos[2] - mc.env_min[2] - 0.1f, 0.0f));
+                    char cmd[48];
+                    snprintf(cmd, sizeof(cmd), "G90G0Z%.3f", probe_z + PROBE_BACK);
+                    if(link_cmd(cmd)) {
+                        probe_seq = P_Back;
+                        probe_t0 = millis();
+                    } else
+                        probe_end("Contact, but Z0 not set (no connection)", false);
+                } else if(mc.flags & DL_FLAG_PROBE_OK) {
                     // Z is the plate thickness now, the retract goes to an absolute height above it
                     char cmd[48];
                     snprintf(cmd, sizeof(cmd), "G10L20P0Z%.3f", cfg.plate);
@@ -2437,21 +2586,32 @@ static void probe_poll (void)
                     snprintf(cmd, sizeof(cmd), "G90G0Z%.3f", cfg.plate + PROBE_RETRACT);
                     if(sent && link_cmd(cmd))
                         probe_seq = P_Done;
-                    else {
-                        probe_seq = P_Off;
-                        strcpy(msg, "Contact, but Z0 not set (no connection)");
-                    }
-                } else {
-                    probe_seq = P_Off;
-                    strcpy(msg, "No contact");
-                }
+                    else
+                        probe_end("Contact, but Z0 not set (no connection)", false);
+                } else
+                    probe_end("No contact, Z0 not set", false);
             }
+            break;
+
+        case P_Back:        // up between the passes
+            if(link_idle() && mc.state == STATE_IDLE && mc.wpos[2] > probe_z + PROBE_BACK - 0.02f) {
+                char cmd[48];
+                snprintf(cmd, sizeof(cmd), "G90G38.2Z%.3fF%u", probe_low, PROBE_SLOW_FEED);
+                if(mc.flags & DL_FLAG_PROBE_ON)
+                    probe_end("Probe still in contact, Z0 not set", false);
+                else if(link_cmd(cmd)) {
+                    probe_slow = true;
+                    probe_seq = P_Start;
+                    probe_t0 = millis();
+                } else
+                    probe_end("Contact, but Z0 not set (no connection)", false);
+            } else if(millis() - probe_t0 > 5000)
+                probe_end("Probe did not move up, Z0 not set", false);
             break;
 
         case P_Done:
             if(link_idle() && mc.state == STATE_IDLE) {
-                probe_seq = P_Off;
-                strcpy(msg, "Z0 set");
+                probe_end("Z0 set", true);
             }
             break;
 
@@ -2628,8 +2788,8 @@ static void action_run (int action, int arg)
         case A_ForceUnlock: link_rt(CMD_RESET); unlock_pending = true; break;
         case A_ZeroX:       tool_zero(0); break;
         case A_ZeroY:       tool_zero(1); break;
-        case A_ToolDn:      tool_d = max(0.0f, roundf(tool_d * 100.0f - max(arg, 1)) / 100.0f); tool_save(); break;
-        case A_ToolUp:      tool_d = min(25.0f, roundf(tool_d * 100.0f + max(arg, 1)) / 100.0f); tool_save(); break;
+        case A_ToolDn:      tool_d = max(0.0f, roundf(tool_d * 100.0f - max(arg, 1)) / 100.0f); tool_d_user = tool_d; tool_save(); break;
+        case A_ToolUp:      tool_d = min(25.0f, roundf(tool_d * 100.0f + max(arg, 1)) / 100.0f); tool_d_user = tool_d; tool_save(); break;
         case A_ToolXDir:    tool_neg ^= 1; tool_save(); break;
         case A_ToolYDir:    tool_neg ^= 2; tool_save(); break;
         case A_ToolOn:      tool_on = !tool_on; break;
@@ -2646,8 +2806,25 @@ static void action_run (int action, int arg)
             if(*sd_sel)
                 screen_show(S_Main);
             break;
+        case A_MachMode:
+            if(mc.online && mc.state == STATE_IDLE && mode_want < 0)
+                mode_request(mc.mode == MODE_LASER ? MODE_CNC : MODE_LASER);
+            break;
+        case A_StartNo:     show(start_box, false); break;
         case A_Start:
-            if(*sd_sel) {
+        case A_StartYes:
+            show(start_box, false);
+            if(*sd_sel && mc.online && mc.state == STATE_IDLE && mode_ok()) {
+                const char *why = action == A_Start ? content_warning() : NULL;
+                if(why) {
+                    char t[256];
+                    snprintf(t, sizeof(t), "%s\n\n%s\n\nStart anyway in the %s mode?", sd_sel, why,
+                             mc.mode == MODE_LASER ? "laser" : "CNC");
+                    set_text(start_text, t);
+                    show(start_box, true);
+                    lv_obj_move_foreground(start_box);
+                    break;
+                }
                 snprintf(cmd, sizeof(cmd), "$F=/%s", sd_sel);
                 link_cmd(cmd);
                 screen_show(S_Main);
@@ -2682,9 +2859,10 @@ static void action_run (int action, int arg)
             break;
         case A_ZoomStop:
             // first tap: feed hold and laser off, then ABORT resets
-            if((mc.state & STATE_HOLD) && (mc.flags & DL_FLAG_HOLD_DONE))
-                link_rt(CMD_RESET);
-            else {
+            if((mc.state & STATE_HOLD) && (mc.flags & DL_FLAG_HOLD_DONE)) {
+                if(abort_ready())
+                    link_rt(CMD_RESET);
+            } else {
                 link_rt(CMD_FEED_HOLD);
                 stop_req = true;
                 stop_at = millis();
@@ -2966,7 +3144,7 @@ static void update_main_buttons (void)
         btn_set(row[7], LV_SYMBOL_PLAY, "Resume", COL_GREEN1, COL_GREEN2, A_Resume);
         btn_enable(row[7], true);
     } else {
-        bool ready = idle && *sd_sel;
+        bool ready = idle && *sd_sel && mode_ok();
         btn_set(row[7], LV_SYMBOL_PLAY, "Start", ready ? COL_GREEN1 : 0, ready ? COL_GREEN2 : 0, A_None, A_Start);
         btn_enable(row[7], ready);
     }
@@ -3049,10 +3227,8 @@ static void update_main (void)
     static uint16_t tool_seq = 0;
     if(preview.seq != tool_seq) {
         tool_seq = preview.seq;
-        if(preview.valid) {
+        if(preview.valid)
             tool_d = constrain(roundf(preview.tool_d * 100.0f) / 100.0f, 0.0f, 25.0f);
-            tool_save();
-        }
     }
     snprintf(buf, sizeof(buf), "%.2f", tool_d);
     set_text(tool_val, buf);
@@ -3072,6 +3248,15 @@ static void update_main (void)
     set_text(b_xy0_mode->text, goto_mach ? "Mach" : "G54");
     btn_enable(b_xy0_go, idle);
 
+    // laser/CNC mode: orange while it is not the one of the loaded file (START is locked then)
+    if(!idle)
+        show(start_box, false);
+    bool m_ok = !*sd_sel || mode_ok(), laser = mc.mode == MODE_LASER;
+    btn_set(b_mach_mode, NULL, laser ? "Laser" : mc.mode == MODE_CNC ? "CNC" : "Lathe",
+            m_ok ? (laser ? COL_PWR1 : COL_FEED1) : COL_ORANGE1, m_ok ? (laser ? COL_PWR2 : COL_FEED2) : COL_ORANGE2,
+            A_None, A_MachMode, 600);
+    btn_enable(b_mach_mode, idle && mode_want < 0);
+
     // jog cross when idle, overrides and progress during a job
     show(jog_box, !job_mode);
     show(ovr_box, job_mode);
@@ -3080,6 +3265,7 @@ static void update_main (void)
         set_text(ovr_val[0], buf);
         snprintf(buf, sizeof(buf), "%u %%", mc.ov_spindle);
         set_text(ovr_val[1], buf);
+        set_text(ovr_name_lbl[1], mc.mode == 1 ? "Power" : "Spindle");
 
         // progress bar and job line once a second (at once when the job starts)
         bool due = prog_job_reset || millis() - prog_t >= 1000;
@@ -3224,6 +3410,12 @@ static void update_main (void)
 // on every screen, the zoom view may be left meanwhile
 static void stop_poll (void)
 {
+    static bool was_done = false;
+    bool done = (mc.state & STATE_HOLD) && (mc.flags & DL_FLAG_HOLD_DONE);
+    if(done && !was_done)
+        hold_done_at = millis();
+    was_done = done;
+
     if(!stop_req)
         return;
 
@@ -3245,7 +3437,7 @@ static void update_zoom (void)
     if(hold_done) {
         btn_set(b_stop, LV_SYMBOL_CLOSE, "ABORT", COL_RED1, COL_RED2, A_ZoomStop);
         border_color(b_stop->obj, C(0xFFFFFF));
-        strcpy(buf, (mc.flags & DL_FLAG_SPINDLE_ON) ? "Stopped" : "Stopped  -  laser off");
+        strcpy(buf, (mc.flags & DL_FLAG_SPINDLE_ON) ? "Stopped" : mc.mode == 1 ? "Stopped  -  laser off" : "Stopped  -  spindle off");
         bg_color(zoom_dot, C(COL_ORANGE1));
     } else {
         btn_set(b_stop, LV_SYMBOL_STOP, "STOP", COL_RED1, COL_RED2, A_ZoomStop);
@@ -3259,6 +3451,7 @@ static void update_zoom (void)
         bg_color(zoom_dot, C(mc.state & STATE_HOLD ? COL_ORANGE1 : COL_RING1));
     }
     b_stop->tap_on_press = true;
+    btn_enable(b_stop, !hold_done || abort_ready());
     set_text(zoom_lbl, buf);
 
     if(zoom_back && (map_changed() || map_zoom_moved() || !last_map) && millis() - last_map >= MAP_REDRAW_MS &&
@@ -3519,7 +3712,7 @@ static void update_screen (void)
                     est_text(e, sizeof(e), est_secs(sd_sel));
                     snprintf(buf, sizeof(buf), "%s\n%s", sd_sel, e);
                 } else
-                    strlcpy(buf, *sd_sel ? sd_sel : "Tap a file", sizeof(buf));
+                    strlcpy(buf, *sd_sel ? sd_sel : files.count >= LINK_FILES_MAX ? "Tap a file\nOnly 100 files are shown, there may be more" : "Tap a file", sizeof(buf));
                 set_text(sd_msg, buf);
 
                 char del[24];
@@ -3649,6 +3842,7 @@ void ui_update (void)
     map_record();
     stop_poll();
     probe_poll();
+    mode_poll();
     save_poll();
     jog_step_poll();
     update_topbar();
@@ -3696,7 +3890,7 @@ void ui_init (void)
     prefs.begin("ui", false);
     if(prefs.isKey("cfg") && prefs.getBytesLength("cfg") == sizeof(cfg))
         prefs.getBytes("cfg", &cfg, sizeof(cfg));
-    tool_d = constrain(prefs.getFloat("tool_d", 6.0f), 0.0f, 25.0f);
+    tool_d = tool_d_user = constrain(prefs.getFloat("tool_d", 6.0f), 0.0f, 25.0f);
     tool_neg = prefs.getUChar("tool_neg", 3) & 3;
     cfg.step = min<uint8_t>(cfg.step, N_VAL(step_val) - 1);
     cfg.probe_feed = min<uint8_t>(cfg.probe_feed, N_VAL(probe_feed_val) - 1);

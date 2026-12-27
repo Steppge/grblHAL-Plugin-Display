@@ -92,7 +92,9 @@ static void command (char *line)
             return;
         }
         else if(!strcmp(line, "shot")) {
+            disableLoopWDT();       // takes about 14 s
             shot();
+            enableLoopWDT();
             return;
         }
         else if(!strcmp(line, "trace")) {
@@ -105,7 +107,9 @@ static void command (char *line)
             return;
         }
         else if(!strcmp(line, "gpupdate")) {
+            disableLoopWDT();       // some minutes
             gp_update_console(arg);
+            enableLoopWDT();
             return;
         }
         else if(!strcmp(line, "resync")) {

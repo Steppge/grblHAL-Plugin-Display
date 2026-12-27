@@ -42,6 +42,8 @@ static void jstr (char *out, size_t n, const char *s)
     out[i] = '\0';
 }
 
+bool ui_start_ok (void);
+
 static void reply (int code, const char *text)
 {
     srv->sendHeader("Cache-Control", "no-store");
@@ -322,7 +324,7 @@ static void h_cmd (void)
         ui_select_file("");
         ok = true;
     } else if(a == "start") {
-        if((ok = idle && !job && *ui_selected_file())) {
+        if((ok = idle && !job && *ui_selected_file() && ui_start_ok())) {
             snprintf(cmd, sizeof(cmd), "$F=/%s", ui_selected_file());
             ok = link_cmd(cmd);
         }
@@ -335,6 +337,12 @@ static void h_cmd (void)
 }
 
 // ------------------------------------------------------------------------
+
+// the selected file may start now: the display may refuse it (ESP32-P4: laser/CNC mode does not match the file)
+bool __attribute__((weak)) ui_start_ok (void)
+{
+    return true;
+}
 
 void web_begin (WebServer &server)
 {

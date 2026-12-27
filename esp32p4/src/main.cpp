@@ -7,6 +7,7 @@
 #include <Arduino.h>
 #include <lvgl.h>
 #include <WiFi.h>
+#include <esp_task_wdt.h>
 #include "display.h"
 #include "touch.h"
 #include "beep.h"
@@ -22,6 +23,9 @@
 #include "battery.h"
 
 #define UI_MS   100     // ui_update() interval
+#define WDT_MS  20000   // loop() hangs this long: restart (longer than some calls to a WiFi chip that does not answer)
+
+SET_LOOP_TASK_STACK_SIZE(16 * 1024);    // default 8 KB, the web status alone needs more than 2 KB
 
 static uint32_t tick (void)
 {
@@ -53,9 +57,10 @@ void setup (void)
 
     lv_display_t *disp = display_begin();
     Serial.println(disp ? "display ok" : "display FAILED");
-    if(disp && touch_begin()) {
-        touch_indev(disp);
-        Serial.println("touch ok");
+    if(disp) {
+        if(touch_begin())
+            Serial.println("touch ok");
+        touch_indev(disp);          // also without an answer: it is reset and asked again (touch_read())
     }
 
     sd_update_check(disp != NULL);  // before WiFi: the card and the WiFi chip share the SDMMC host
@@ -74,6 +79,17 @@ void setup (void)
     Serial.printf("free internal RAM %u bytes, PSRAM %u bytes\n", heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                   heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
     wifi_boot_done();               // WiFi connects last, some seconds after the rest is up
+
+    // The framework only watches the idle task of core 0 (5 s): loop() too, else a hang leaves a dead screen
+    // with a dead STOP button until the power is switched off. SD jobs run on in the controller.
+    esp_task_wdt_config_t wdt = {};
+    wdt.timeout_ms = WDT_MS;
+    wdt.idle_core_mask = 1 << 0;
+    wdt.trigger_panic = true;
+    if(esp_task_wdt_reconfigure(&wdt) == ESP_OK)
+        enableLoopWDT();
+    else
+        Serial.println("watchdog: not changed, loop() is not watched");
 }
 
 void loop (void)

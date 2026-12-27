@@ -5,12 +5,17 @@
 #include <Wire.h>
 #include "touch.h"
 #include "pins.h"
+#include "display.h"
 
 #define GT911_ADDR      0x5D
 #define REG_PRODUCT_ID  0x8140
 #define REG_STATUS      0x814E      // bit 7: new data, bits 0-3: number of points
 #define REG_POINT1      0x8150      // x low, x high, y low, y high, ...
 #define TOUCH_LOST_MS   100         // no answer for this long: released
+#define TOUCH_RESET_MS 1000         // no answer for this long: reset, again and again at this interval ...
+#define TOUCH_RESETS     10         // ... after so many only every TOUCH_SLOW_MS
+#define TOUCH_SLOW_MS 10000
+#define TOUCH_RETRY_MS  100         // not answering: asked only this often (a read may wait 50 ms)
 
 static bool pressed = false, was_pressed = false, blocked = false;
 static bool (*filter)(lv_point_t p) = NULL;
@@ -41,7 +46,8 @@ static void reg_write (uint16_t reg, uint8_t value)
     Wire.endTransmission();
 }
 
-bool touch_begin (void)
+// chip and I2C bus, about 80 ms
+static void touch_reset (void)
 {
     // reset with INT low selects address 0x5D
     pinMode(PIN_TOUCH_INT, OUTPUT);
@@ -54,7 +60,13 @@ bool touch_begin (void)
     pinMode(PIN_TOUCH_INT, INPUT);
     delay(50);
 
+    Wire.end();
     Wire.begin(PIN_TOUCH_SDA, PIN_TOUCH_SCL, 400000);
+}
+
+bool touch_begin (void)
+{
+    touch_reset();
 
     char id[5] = {};
     if(!reg_read(REG_PRODUCT_ID, (uint8_t *)id, 4)) {
@@ -68,9 +80,17 @@ bool touch_begin (void)
 
 static void touch_read (lv_indev_t *indev, lv_indev_data_t *data)
 {
-    static uint32_t answered = 0;
+    static uint32_t answered = 0, asked = 0, reset_at = 0;
+    static bool lost = false;
+    static unsigned resets = 0;
     uint8_t status;
-    bool ok = reg_read(REG_STATUS, &status, 1);
+    bool ok = false;
+
+    if(!lost || millis() - asked >= TOUCH_RETRY_MS) {
+        asked = millis();
+        ok = reg_read(REG_STATUS, &status, 1);
+        lost = !ok;
+    }
 
     // without new data the last state stays
     if(ok && (status & 0x80)) {
@@ -84,10 +104,27 @@ static void touch_read (lv_indev_t *indev, lv_indev_data_t *data)
     }
 
     // the controller does not answer: a touch must not stay "pressed" (buttons that act on holding)
-    if(ok)
+    if(ok) {
         answered = millis();
-    else if(pressed && millis() - answered > TOUCH_LOST_MS)
-        pressed = false;
+        if(resets) {
+            Serial.printf("touch: answers again after %u reset(s)\n", resets);
+            trace("touch back");
+        }
+        resets = 0;
+    } else {
+        if(pressed && millis() - answered > TOUCH_LOST_MS)
+            pressed = false;
+        // without the touch the STOP button is dead: get it back
+        if(millis() - answered > TOUCH_RESET_MS &&
+           millis() - reset_at > (resets < TOUCH_RESETS ? TOUCH_RESET_MS : TOUCH_SLOW_MS)) {
+            if(resets++ == 0) {
+                Serial.println("touch: no answer, reset");
+                trace("touch lost");
+            }
+            touch_reset();
+            reset_at = millis();
+        }
+    }
 
     // a new touch is asked once; a refused one stays released for LVGL until the finger is lifted
     lv_point_t p = { last_x, last_y };

@@ -7,6 +7,7 @@
 #include <Update.h>
 #include <Preferences.h>
 #include <time.h>
+#include <esp_task_wdt.h>
 #include "wlan.h"
 #include "pins.h"
 #include "link.h"
@@ -21,6 +22,14 @@
 wifi_cfg_t wifi_cfg = {};
 
 static Preferences prefs;
+
+// loop() may be watched by the task watchdog (ESP32-P4: main.cpp): fed in what takes long
+static void wdt_feed (void)
+{
+    if(esp_task_wdt_status(NULL) == ESP_OK)
+        esp_task_wdt_reset();
+}
+
 // Browsers (Chrome on Android in particular) keep spare connections open that send nothing at first.
 // WebServer serves one connection at a time and would wait up to 5 s for a request on such a socket while
 // the other requests queue up. A connection without a request is parked as soon as another one waits,
@@ -281,6 +290,7 @@ static void update_setup (void)
         }
     }, []() {
         HTTPUpload &up = server.upload();
+        wdt_feed();
         if(up.status == UPLOAD_FILE_START) {
             // with the file size (web interface: /update?size=n) the progress counts to the end of the file,
             // without it to the end of the partition
@@ -395,7 +405,9 @@ static void start (void)
         return;
     }
 
+    wdt_feed();
     board_init_once();
+    wdt_feed();
     if(WiFi.getMode() == WIFI_STA)
         WiFi.disconnect();
     else
@@ -414,8 +426,11 @@ static void begin_now (void)
         WiFi.setTxPower((wifi_power_t)WIFI_TX_QDBM);     // after WiFi.mode(), before connecting
     begin_pending = false;
     connecting_since = millis();
+    // each call may wait some seconds for a WiFi chip that does not answer
+    wdt_feed();
     WiFi.setHostname(host);
     WiFi.setSleep(false);       // short response times for the sender
+    wdt_feed();
     WiFi.setAutoReconnect(true);
     WiFi.begin(target_ssid(), target_pass());
 }
@@ -459,6 +474,7 @@ void wifi_begin (void (*progress)(unsigned pct))
 
     // progress of both update paths, the display shows it
     Update.onProgress([](size_t done, size_t total) {
+        wdt_feed();
         if(on_progress && total)
             on_progress((unsigned)(done * 100 / total));
     });
@@ -582,6 +598,7 @@ void wifi_scan_start (void)
         delay(100);
     }
 
+    wdt_feed();
     WiFi.scanDelete();
     scanning = WiFi.scanNetworks(true) == WIFI_SCAN_RUNNING;
     if(!scanning) {

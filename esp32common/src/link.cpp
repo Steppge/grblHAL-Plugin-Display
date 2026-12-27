@@ -286,6 +286,11 @@ static void preview_poll (uint32_t now)
         preview_failed();
 }
 
+static int cmp_file (const void *a, const void *b)
+{
+    return strcasecmp((const char *)a, (const char *)b);
+}
+
 static void handle_line (char *line)
 {
     char *star = strrchr(line, '*');
@@ -342,6 +347,8 @@ static void handle_line (char *line)
             files.count = -1;
         else if(files.done)
             files.count = 0;
+        if(files.count > 1)         // the card gives them in the order they were written
+            qsort(files.name, files.count, sizeof(files.name[0]), cmp_file);
         files.done = true;
         files.seq++;
     } else if(!strncmp(line, "PB,", 3)) {
