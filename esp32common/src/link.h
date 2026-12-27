@@ -95,6 +95,8 @@ struct machine_t {
     uint16_t gp_key_seq;    // counts reported buttons
     uint8_t gp_flags;       // gamepad state GP_xxx (0 = unknown or no gamepad plugin)
     uint8_t gp_pair;        // seconds left in the pairing window
+    uint8_t jog_step;       // jog step of the controller (0..4, shared with the gamepad D-pad), from $GS
+    uint16_t jog_step_seq;  // counts $GS lines with a jog step (0: the controller does not report one)
 };
 
 struct file_list_t {

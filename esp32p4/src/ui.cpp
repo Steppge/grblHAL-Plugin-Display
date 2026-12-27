@@ -46,11 +46,11 @@
 #define ACT_H    236
 #define ROW_Y    496    // fixed button row
 #define ROW_H     92
-#define ROW_N      7
+#define ROW_N      8
 
 enum action_t {
     A_None = -1,
-    A_Menu, A_Back, A_Home, A_Unlock, A_Reset, A_ForceUnlock, A_ZeroXY, A_ZeroZ,
+    A_Menu, A_Back, A_Home, A_Unlock, A_Reset, A_ForceUnlock, A_ZeroX, A_ZeroY, A_ZeroZ,
     A_Hold, A_Resume, A_Load, A_Start, A_FeedDn, A_FeedUp, A_FeedReset, A_PwrDn, A_PwrUp, A_PwrReset,
     A_Zoom, A_ZoomBack, A_ZoomStop, A_View, A_CornerGo,
     A_ScrMove, A_ScrProbe, A_ScrLaser, A_ScrSd,
@@ -62,7 +62,8 @@ enum action_t {
     A_ScrSettings, A_Key, A_KeyDel, A_KeyClr, A_KeyNow, A_Save, A_JobReset,
     A_ScrWifi, A_WifiToggle, A_WifiSave, A_WifiScan, A_WebMode, A_FwOk, A_FwCancel,
     A_GpChange, A_GpCancel, A_GpDefaults, A_GpPair, A_GpForget, A_Mode,
-    A_ScrGoto, A_GField, A_GKey, A_GDel, A_GClr, A_GOrder, A_GMach, A_GGo
+    A_ScrGoto, A_GField, A_GKey, A_GDel, A_GClr, A_GOrder, A_GMach, A_GGo,
+    A_ToolDn, A_ToolUp, A_ToolXDir, A_ToolYDir, A_ToolOn, A_XY0Mode, A_XY0Go
 };
 
 enum screen_t { S_Main, S_Zoom, S_Menu, S_Move, S_Probe, S_Laser, S_Sd, S_SetGroups, S_SetList, S_SetEdit, S_Gamepad, S_Wifi,
@@ -73,6 +74,8 @@ struct ui_btn_t {
     int tap, hold;          // actions
     uint16_t hold_ms;
     bool tap_on_press;
+    bool repeat;            // held: the tap action again and again, faster after a while (arg: step multiplier)
+    uint32_t next;          // time of the next repeat
     bool fired;
     uint32_t t0;
     uint32_t c1, c2;        // gradient colors, both 0 = glass
@@ -110,9 +113,20 @@ static ui_btn_t *row[ROW_N], *b_zoom, *b_view, *b_corner;
 enum { CORNER_LL, CORNER_LR, CORNER_UR, CORNER_UL, CORNER_MID, CORNERS };
 static uint8_t corner_sel = CORNER_LL;
 static lv_obj_t *corner_dot, *dro_rname[3][3], *dro_rval[3][3];    // right side: tool, stock, path (Z: top, cut)
-#define DRO_RVAL_DX  58     // values right of the names
+#define DRO_RVAL_DX  42     // values right of the names
 #define TOOL3D_D         3.0f   // tool diameter in the 3D view without a tool list (mm)
-#define DRO_RIGHT_X 240     // left edge of "stock ..." in the position card
+#define DRO_RIGHT_X 180     // left edge of "stock ..." in the position card
+#define DRO_W       328     // position card, the cutter card right of it
+#define TOOL_X      (SIDE_X + DRO_W + 8)
+#define TOOL_W      (SIDE_X + SIDE_W - TOOL_X)
+// cutter card: diameter, side of the edge per axis (minus: the work zero is on the + side of the tool,
+// e.g. touching the right/back edge with +X to the left), on: X0/Y0 set the axis to -/+ radius
+static float tool_d = 6.0f;
+static uint8_t tool_neg = 3;            // bit 0: X minus, bit 1: Y minus (stored)
+static bool tool_on = false;            // not stored: off after every start
+static lv_obj_t *tool_card, *tool_val;
+static ui_btn_t *b_tool_dir[2], *b_tool_on;
+static ui_btn_t *b_xy0_mode, *b_xy0_go;  // jog card: X0 Y0 of G54 or of the machine (goto_mach)
 static lv_obj_t *jog_box, *ovr_box, *ovr_val[2];
 static ui_btn_t *b_step_main[5];
 static int map_ox = 6, map_oy = 6;     // canvas position in the map card
@@ -379,6 +393,7 @@ static void btn_event (lv_event_t *e)
         case LV_EVENT_PRESSED:
             beep_click();
             b->t0 = millis();
+            b->next = b->t0 + 400;
             b->fired = false;
             if(b->tap_on_press && b->tap != A_None) {
                 b->fired = true;
@@ -387,6 +402,15 @@ static void btn_event (lv_event_t *e)
             break;
 
         case LV_EVENT_PRESSING:
+            // repeat: first one at once (tap_on_press), from 0.4 s every 70 ms, from 2 s in steps of ten
+            if(b->repeat && b->tap != A_None) {
+                uint32_t now = millis(), t = now - b->t0;
+                if(t >= 400 && (int32_t)(now - b->next) >= 0) {
+                    b->next = now + 70;
+                    action_run(b->tap, t >= 2000 ? 10 : 1);
+                }
+                break;
+            }
             if(b->hold != A_None && !b->fired) {
                 uint32_t t = millis() - b->t0;
                 if(t >= b->hold_ms) {
@@ -493,6 +517,7 @@ static ui_btn_t *btn (lv_obj_t *parent, int x, int y, int w, int h, int r, const
     b->hold = hold;
     b->hold_ms = hold_ms;
     b->tap_on_press = false;
+    b->repeat = false;
     b->fired = true;
     b->arg = 0;
     btn_colors(b, c1, c2);
@@ -1026,7 +1051,7 @@ static void build_main (lv_obj_t *s)
     }, LV_EVENT_CLICKED, NULL);
 
     // position, tapping it opens Go to (not during a job)
-    dro_card = glass(s, SIDE_X, CARD_Y, SIDE_W, DRO_H, 18);
+    dro_card = glass(s, SIDE_X, CARD_Y, DRO_W, DRO_H, 18);
     lv_obj_add_flag(dro_card, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_style_border_width(dro_card, 2, LV_STATE_PRESSED);
     lv_obj_set_style_border_opa(dro_card, 200, LV_STATE_PRESSED);
@@ -1038,7 +1063,7 @@ static void build_main (lv_obj_t *s)
     }, LV_EVENT_CLICKED, NULL);
     for(int i = 0; i < 3; i++) {
         int y = 4 + i * 56;
-        lv_obj_t *badge = box(dro_card, 14, y + 8, 40, 40);
+        lv_obj_t *badge = box(dro_card, 10, y + 10, 36, 36);
         lv_obj_remove_flag(badge, LV_OBJ_FLAG_CLICKABLE);       // a tap on the badge opens Go to as well
         lv_obj_set_style_radius(badge, 10, 0);
         gradient(badge, ax_col[i], lv_color_to_u32(lv_color_darken(C(ax_col[i]), 90)) & 0xFFFFFF, LV_GRAD_DIR_VER);
@@ -1046,14 +1071,14 @@ static void build_main (lv_obj_t *s)
         lv_obj_center(l);
 
         // left: work position centered over the machine position
-        dro_val[i] = label(dro_card, &lv_font_montserrat_36, COL_TEXT, "0.00");
+        dro_val[i] = label(dro_card, &lv_font_montserrat_28, COL_TEXT, "0.00");
         lv_obj_set_style_text_align(dro_val[i], LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_set_width(dro_val[i], DRO_RIGHT_X - 70);
-        lv_obj_set_pos(dro_val[i], 62, y - 2);
+        lv_obj_set_width(dro_val[i], DRO_RIGHT_X - 54);
+        lv_obj_set_pos(dro_val[i], 50, y + 4);
         dro_mach[i] = label(dro_card, &lv_font_montserrat_14, COL_MUTED, "");
         lv_obj_set_style_text_align(dro_mach[i], LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_set_width(dro_mach[i], DRO_RIGHT_X - 70);
-        lv_obj_set_pos(dro_mach[i], 62, y + 38);
+        lv_obj_set_width(dro_mach[i], DRO_RIGHT_X - 54);
+        lv_obj_set_pos(dro_mach[i], 50, y + 38);
         // right: selected corner of the preview (Z: deepest cut) centered over the workpiece range
         for(int k = 0; k < 3; k++) {
             dro_rname[i][k] = label(dro_card, &lv_font_montserrat_14, COL_MUTED, "");
@@ -1062,6 +1087,26 @@ static void build_main (lv_obj_t *s)
             lv_obj_set_pos(dro_rval[i][k], DRO_RIGHT_X + DRO_RVAL_DX, y + 2 + k * 18);
         }
     }
+
+    // cutter: diameter, edge side per axis, on/off for X0/Y0 (tool_zero())
+    tool_card = glass(s, TOOL_X, CARD_Y, TOOL_W, DRO_H, 18);
+    lv_obj_t *tl = label(tool_card, &lv_font_montserrat_14, COL_MUTED, "Cutter D");
+    lv_obj_set_width(tl, TOOL_W);
+    lv_obj_set_style_text_align(tl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_pos(tl, 0, 6);
+    tool_val = label(tool_card, &lv_font_montserrat_24, COL_TEXT, "");
+    lv_obj_set_width(tool_val, TOOL_W);
+    lv_obj_set_style_text_align(tool_val, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_pos(tool_val, 0, 24);
+    int bw = (TOOL_W - 18) / 2;
+    for(int i = 0; i < 2; i++) {
+        ui_btn_t *b = btn(tool_card, 6 + i * (bw + 6), 56, bw, 36, 10, i ? LV_SYMBOL_UP : LV_SYMBOL_DOWN, NULL, 0, 0,
+                          i ? A_ToolUp : A_ToolDn);
+        b->tap_on_press = true;
+        b->repeat = true;
+        b_tool_dir[i] = btn(tool_card, 6 + i * (bw + 6), 96, bw, 32, 10, NULL, "", 0, 0, i ? A_ToolYDir : A_ToolXDir);
+    }
+    b_tool_on = btn(tool_card, 6, 132, TOOL_W - 12, 34, 10, NULL, "", 0, 0, A_ToolOn);
 
     // below: jog cross with the step size when idle, overrides and progress during a job;
     // tapping the card outside its buttons opens the large Move screen (not during a job)
@@ -1085,8 +1130,11 @@ static void build_main (lv_obj_t *s)
     btn(jog_box, 8, 83, 70, 70, 14, NULL, "X-", COL_FEED1, COL_FEED2, A_JogXm);
     btn(jog_box, 156, 83, 70, 70, 14, NULL, "X+", COL_FEED1, COL_FEED2, A_JogXp);
     btn(jog_box, 82, 158, 70, 70, 14, NULL, "Y-", COL_FEED1, COL_FEED2, A_JogYm);
-    btn(jog_box, 236, 8, 74, 107, 14, NULL, "Z+", COL_PWR1, COL_PWR2, A_JogZp);
-    btn(jog_box, 236, 121, 74, 107, 14, NULL, "Z-", COL_PWR1, COL_PWR2, A_JogZm);
+    btn(jog_box, 156, 8, 70, 70, 14, NULL, "Z+", COL_PWR1, COL_PWR2, A_JogZp);
+    btn(jog_box, 156, 158, 70, 70, 14, NULL, "Z-", COL_PWR1, COL_PWR2, A_JogZm);
+    // go to X0 Y0 (hold), Z stays; G54 / machine zero like Go to
+    b_xy0_mode = btn(jog_box, 236, 8, 76, 70, 14, NULL, "", 0, 0, A_XY0Mode);
+    b_xy0_go = btn(jog_box, 236, 83, 76, 145, 14, LV_SYMBOL_GPS, "XY0", COL_GREEN1, COL_GREEN2, A_None, A_XY0Go, 600);
     for(int i = 0; i < N_VAL(step_val); i++)
         b_step_main[i] = btn(jog_box, 320, 8 + i * 45, 104, 40, 10, NULL, step_names[i], 0, 0, A_Step0 + i);
 
@@ -1118,7 +1166,7 @@ static void build_main (lv_obj_t *s)
 
     // fixed button row, buttons that cannot be used are greyed but never rearranged
     for(int k = 0; k < ROW_N; k++)
-        row[k] = btn(s, 12 + k * 144, ROW_Y, 136, ROW_H, 18, NULL, NULL, 0, 0, A_None);
+        row[k] = btn(s, 12 + k * 126, ROW_Y, 118, ROW_H, 18, NULL, NULL, 0, 0, A_None);
 }
 
 static void build_zoom (lv_obj_t *s)
@@ -2231,6 +2279,64 @@ static void save_poll (void)
         prefs.putUChar("gorder", goto_order);
     if(prefs.getBool("gmach", false) != goto_mach)
         prefs.putBool("gmach", goto_mach);
+    if(prefs.getFloat("tool_d", 6.0f) != tool_d)
+        prefs.putFloat("tool_d", tool_d);
+    if(prefs.getUChar("tool_neg", 3) != tool_neg)
+        prefs.putUChar("tool_neg", tool_neg);
+}
+
+// Jog step shared with the controller (gamepad D-pad, Share cycles it): the controller reports its step in
+// $GS. The first report after a (re)connect gets the step of the display, later changes come from Share.
+static int jog_step_seen = -1;          // step last reported by the controller, -1 = not since the connect
+static uint16_t jog_step_seq = 0;
+static uint32_t jog_step_sent = 0;      // a report sent before the controller had our step is ignored
+
+static void jog_step_send (void)
+{
+    char body[8];
+
+    snprintf(body, sizeof(body), "JS,%u", cfg.step);
+    link_send(body);
+    jog_step_seen = cfg.step;
+    jog_step_sent = millis();
+}
+
+static void jog_step_poll (void)
+{
+    if(!mc.online) {
+        jog_step_seen = -1;
+        return;
+    }
+    if(mc.jog_step_seq == jog_step_seq)
+        return;
+    jog_step_seq = mc.jog_step_seq;
+
+    int s = min<int>(mc.jog_step, N_VAL(step_val) - 1);
+    if(jog_step_seen < 0) {
+        if(s != cfg.step)
+            jog_step_send();
+        jog_step_seen = cfg.step;
+    } else if(s != jog_step_seen && millis() - jog_step_sent > 1500) {
+        jog_step_seen = s;
+        cfg.step = (uint8_t)s;
+        save_cfg();
+    }
+}
+
+// cutter card: stored with the other settings (save_poll()), own keys so that "cfg" keeps its size
+static void tool_save (void)
+{
+    save_cfg();
+}
+
+// X0/Y0: with the cutter card on, the axis gets -/+ radius (the tool touches the edge from outside)
+static void tool_zero (int axis)
+{
+    char cmd[40];
+    float v = tool_on ? (tool_neg & (1 << axis) ? -tool_d : tool_d) / 2.0f : 0.0f;
+
+    snprintf(cmd, sizeof(cmd), "G10L20P0%c%.3f", "XY"[axis], v);
+    link_cmd(cmd);
 }
 
 static void jog (int axis, float dir)
@@ -2492,7 +2598,18 @@ static void action_run (int action, int arg)
         case A_Unlock:      link_cmd("$X"); break;
         case A_Reset:       link_rt(CMD_RESET); break;
         case A_ForceUnlock: link_rt(CMD_RESET); unlock_pending = true; break;
-        case A_ZeroXY:      link_cmd("G10L20P0X0Y0"); break;
+        case A_ZeroX:       tool_zero(0); break;
+        case A_ZeroY:       tool_zero(1); break;
+        case A_ToolDn:      tool_d = max(0.0f, roundf(tool_d * 100.0f - max(arg, 1)) / 100.0f); tool_save(); break;
+        case A_ToolUp:      tool_d = min(25.0f, roundf(tool_d * 100.0f + max(arg, 1)) / 100.0f); tool_save(); break;
+        case A_ToolXDir:    tool_neg ^= 1; tool_save(); break;
+        case A_ToolYDir:    tool_neg ^= 2; tool_save(); break;
+        case A_ToolOn:      tool_on = !tool_on; break;
+        case A_XY0Mode:     goto_mach = !goto_mach; save_cfg(); break;
+        case A_XY0Go:
+            if(mc.online && mc.state == STATE_IDLE)
+                link_cmd(goto_mach ? "G53G0X0Y0" : "G90G0X0Y0");
+            break;
         case A_ZeroZ:       link_cmd("G10L20P0Z0"); break;
         case A_Hold:        link_rt(CMD_FEED_HOLD); break;
         case A_Resume:      link_rt(CMD_CYCLE_START); break;
@@ -2599,6 +2716,7 @@ static void action_run (int action, int arg)
         case A_JogZp:       jog(2, 1); break;
         case A_Step0: case A_Step1: case A_Step2: case A_Step3: case A_Step4:
             cfg.step = action - A_Step0;
+            jog_step_send();
             save_cfg();
             break;
         case A_PlateDn:     cfg.plate = max(0.0f, cfg.plate - 0.1f); save_cfg(); break;
@@ -2799,28 +2917,30 @@ static void update_main_buttons (void)
         btn_enable(row[1], alarm && !(mc.flags & DL_FLAG_LIMIT_ON));
     }
 
-    btn_set(row[2], LV_SYMBOL_GPS, "X0 Y0", COL_FEED1, COL_FEED2, A_None, A_ZeroXY);
+    btn_set(row[2], LV_SYMBOL_GPS, "X0", COL_FEED1, COL_FEED2, A_None, A_ZeroX);
     btn_enable(row[2], idle);
-    btn_set(row[3], LV_SYMBOL_DOWN, "Z0", COL_FEED1, COL_FEED2, A_None, A_ZeroZ);
+    btn_set(row[3], LV_SYMBOL_GPS, "Y0", COL_FEED1, COL_FEED2, A_None, A_ZeroY);
     btn_enable(row[3], idle);
-    btn_set(row[4], LV_SYMBOL_SD_CARD, "SD card", 0, 0, A_Load);
+    btn_set(row[4], LV_SYMBOL_DOWN, "Z0", COL_FEED1, COL_FEED2, A_None, A_ZeroZ);
     btn_enable(row[4], idle);
+    btn_set(row[5], LV_SYMBOL_SD_CARD, "SD card", 0, 0, A_Load);
+    btn_enable(row[5], idle);
 
     // HOLD while running, STOP (hold to abort) once the hold is complete
     if(hold_done)
-        btn_set(row[5], LV_SYMBOL_STOP, "Stop", COL_RED1, COL_RED2, A_None, A_Reset);
+        btn_set(row[6], LV_SYMBOL_STOP, "Stop", COL_RED1, COL_RED2, A_None, A_Reset);
     else
-        btn_set(row[5], LV_SYMBOL_PAUSE, "Hold", COL_ORANGE1, COL_ORANGE2, A_Hold, A_None, LONG_PRESS_MS, true);
-    btn_enable(row[5], hold_done || (mc.online && (mc.state & (STATE_CYCLE | STATE_JOG))));
+        btn_set(row[6], LV_SYMBOL_PAUSE, "Hold", COL_ORANGE1, COL_ORANGE2, A_Hold, A_None, LONG_PRESS_MS, true);
+    btn_enable(row[6], hold_done || (mc.online && (mc.state & (STATE_CYCLE | STATE_JOG))));
 
     // RESUME after a hold, START (hold) with a loaded file
     if(held) {
-        btn_set(row[6], LV_SYMBOL_PLAY, "Resume", COL_GREEN1, COL_GREEN2, A_Resume);
-        btn_enable(row[6], true);
+        btn_set(row[7], LV_SYMBOL_PLAY, "Resume", COL_GREEN1, COL_GREEN2, A_Resume);
+        btn_enable(row[7], true);
     } else {
         bool ready = idle && *sd_sel;
-        btn_set(row[6], LV_SYMBOL_PLAY, "Start", ready ? COL_GREEN1 : 0, ready ? COL_GREEN2 : 0, A_None, A_Start);
-        btn_enable(row[6], ready);
+        btn_set(row[7], LV_SYMBOL_PLAY, "Start", ready ? COL_GREEN1 : 0, ready ? COL_GREEN2 : 0, A_None, A_Start);
+        btn_enable(row[7], ready);
     }
 }
 
@@ -2880,21 +3000,49 @@ static void update_main (void)
                 name[k] = "tool";
                 snprintf(val[k++], sizeof(val[0]), "%.2f", corner_sel == CORNER_MID ? mc.wpos[i] : (c < mid ? mc.wpos[i] + r : mc.wpos[i] - r));
                 name[k] = "stock";
-                snprintf(val[k++], sizeof(val[0]), "%.2f .. %.2f", lo - r, hi + r);
+                snprintf(val[k++], sizeof(val[0]), "%.1f..%.1f", lo - r, hi + r);
             }
             name[k] = "path";
-            snprintf(val[k], sizeof(val[0]), "%.2f .. %.2f", lo, hi);
+            snprintf(val[k], sizeof(val[0]), "%.1f..%.1f", lo, hi);
         } else if(preview.valid && preview.has_z) {
             name[0] = "top";
             snprintf(val[0], sizeof(val[0]), "%.2f", preview.z1);
             name[1] = "cut";
-            snprintf(val[1], sizeof(val[1]), "%.2f .. %.2f", preview.z1, preview.z0);
+            snprintf(val[1], sizeof(val[1]), "%.1f..%.1f", preview.z1, preview.z0);
         }
         for(int k = 0; k < 3; k++) {
             set_text(dro_rname[i][k], name[k]);
             set_text(dro_rval[i][k], val[k]);
         }
     }
+
+    // cutter card: a new preview sets the diameter from the tool list of the file, 0 without one;
+    // green frame while X0/Y0 take the radius off
+    static uint16_t tool_seq = 0;
+    if(preview.seq != tool_seq) {
+        tool_seq = preview.seq;
+        if(preview.valid) {
+            tool_d = constrain(roundf(preview.tool_d * 100.0f) / 100.0f, 0.0f, 25.0f);
+            tool_save();
+        }
+    }
+    snprintf(buf, sizeof(buf), "%.2f", tool_d);
+    set_text(tool_val, buf);
+    for(int i = 0; i < 2; i++)
+        set_text(b_tool_dir[i]->text, tool_neg & (1 << i) ? (i ? "Y -" : "X -") : (i ? "Y +" : "X +"));
+    if(tool_on != (b_tool_on->c1 != 0))
+        btn_colors(b_tool_on, tool_on ? COL_GREEN1 : 0, tool_on ? COL_GREEN2 : 0);
+    set_text(b_tool_on->text, tool_on ? LV_SYMBOL_OK " On" : "Off");
+    border_color(tool_card, C(tool_on ? COL_GREEN1 : 0xFFFFFF));
+    lv_opa_t bo = tool_on ? 255 : 40;
+    if(lv_obj_get_style_border_opa(tool_card, 0) != bo)
+        lv_obj_set_style_border_opa(tool_card, bo, 0);
+    int bwid = tool_on ? 2 : 1;
+    if(lv_obj_get_style_border_width(tool_card, 0) != bwid)
+        lv_obj_set_style_border_width(tool_card, bwid, 0);
+
+    set_text(b_xy0_mode->text, goto_mach ? "Mach" : "G54");
+    btn_enable(b_xy0_go, idle);
 
     // jog cross when idle, overrides and progress during a job
     show(jog_box, !job_mode);
@@ -3436,6 +3584,7 @@ void ui_update (void)
     map_record();
     probe_poll();
     save_poll();
+    jog_step_poll();
     update_topbar();
     map_swap();
     update_screen();
@@ -3481,6 +3630,8 @@ void ui_init (void)
     prefs.begin("ui", false);
     if(prefs.isKey("cfg") && prefs.getBytesLength("cfg") == sizeof(cfg))
         prefs.getBytes("cfg", &cfg, sizeof(cfg));
+    tool_d = constrain(prefs.getFloat("tool_d", 6.0f), 0.0f, 25.0f);
+    tool_neg = prefs.getUChar("tool_neg", 3) & 3;
     cfg.step = min<uint8_t>(cfg.step, N_VAL(step_val) - 1);
     cfg.probe_feed = min<uint8_t>(cfg.probe_feed, N_VAL(probe_feed_val) - 1);
     cfg.laser_pwr = min<uint8_t>(cfg.laser_pwr, N_VAL(laser_pwr_val) - 1);

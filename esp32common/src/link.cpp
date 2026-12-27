@@ -345,10 +345,15 @@ static void handle_line (char *line)
         mc.gp_key = (int8_t)atoi(line + 3);
         mc.gp_key_seq++;
     } else if(!strncmp(line, "GS,", 3)) {
-        unsigned flags, left;
-        if(sscanf(line + 3, "%x,%u", &flags, &left) == 2) {
+        unsigned flags, left, step;
+        int n = sscanf(line + 3, "%x,%u,%u", &flags, &left, &step);
+        if(n >= 2) {
             mc.gp_flags = (uint8_t)flags;
             mc.gp_pair = (uint8_t)left;
+        }
+        if(n == 3) {
+            mc.jog_step = (uint8_t)step;
+            mc.jog_step_seq++;
         }
     } else if(!strncmp(line, "MS,", 3)) {
         strlcpy(mc.msg, line + 3, sizeof(mc.msg));
