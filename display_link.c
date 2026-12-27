@@ -93,9 +93,10 @@
     $GK,<button>*<hh>       the button pressed (setting value of the gamepad plugin), -1 = no gamepad
     >GP,<cmd>*<hh>          gamepad plugin: 1 open the pairing window of its ESP32 (60 s), 0 close it,
                             2 clear its allow list (forget all controllers), answered with $GS
-    $GS,<flags>,<pair>*<hh> gamepad state, on changes and once a second: flags (hex) 1 = gamepad plugin,
+    $GS,<flags>,<pair>,<step>*<hh> gamepad state, on changes and once a second: flags (hex) 1 = gamepad plugin,
                             2 = ESP32 link, 4 = controller connected, 8 = pairing window open, 10 = jog enable on;
-                            pair: seconds left in the pairing window
+                            pair: seconds left in the pairing window; step: jog step 0..4 (0.01/0.05/0.1/1/10 mm)
+    >JS,<step>*<hh>         jog step of the display (0..4), the gamepad D-pad uses it, Share cycles it
 
   Errors (status codes) of commands and SD jobs:
 
@@ -199,17 +200,37 @@ __attribute__((weak)) uint8_t gamepad_status (uint8_t *pair_left)
 
 static void send_line (const char *body);
 
+// Jog step shared by the display and the gamepad D-pad (Share cycles it), replaces the weak versions of the
+// gamepad plugin; the TS35 display (tft_display.c) has its own
+static const float jog_step_val[] = { 0.01f, 0.05f, 0.1f, 1.0f, 10.0f };
+static uint8_t jog_step = 3;
+
+#if !TFT_DISPLAY_ENABLE
+float tft_move_step_mm (void)
+{
+    return jog_step_val[jog_step];
+}
+
+float tft_move_step_next (void)
+{
+    jog_step = (jog_step + 1) % (sizeof(jog_step_val) / sizeof(jog_step_val[0]));
+
+    return jog_step_val[jog_step];
+}
+#endif
+
 // $GS on changes and once a second (force)
 static void gamepad_report (bool force)
 {
-    static uint8_t last_flags = 0xFF, last_left = 0xFF;
+    static uint8_t last_flags = 0xFF, last_left = 0xFF, last_step = 0xFF;
     uint8_t left, flags = gamepad_status(&left);
 
-    if(force || flags != last_flags || left != last_left) {
-        char body[16];
+    if(force || flags != last_flags || left != last_left || jog_step != last_step) {
+        char body[20];
         last_flags = flags;
         last_left = left;
-        snprintf(body, sizeof(body), "GS,%X,%u", flags, left);
+        last_step = jog_step;
+        snprintf(body, sizeof(body), "GS,%X,%u,%u", flags, left, jog_step);
         send_line(body);
     }
 }
@@ -1430,6 +1451,12 @@ static void handle_line (char *line)
 
     else if(!strncmp(line, "GP,", 3)) {
         gamepad_pair((uint8_t)(line[3] - '0'));
+        gamepad_report(true);
+    }
+
+    else if(!strncmp(line, "JS,", 3)) {
+        if(line[3] >= '0' && line[3] < '0' + (char)(sizeof(jog_step_val) / sizeof(jog_step_val[0])))
+            jog_step = (uint8_t)(line[3] - '0');
         gamepad_report(true);
     }
 
