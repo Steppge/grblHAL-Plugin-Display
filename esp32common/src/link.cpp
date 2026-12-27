@@ -27,6 +27,7 @@ static uint8_t q_head = 0, q_count = 0, q_tries = 0;
 static uint16_t next_id = 1;
 static uint32_t q_sent = 0, q_wait = 0;
 static bool q_await = false;
+uint16_t link_stops = 0;
 bool link_log = false;          // console "linklog on": every line to the controller (but HB) on the console
 
 void link_send (const char *body)
@@ -46,6 +47,14 @@ void link_send (const char *body)
 void link_rt (uint8_t cmd)
 {
     char body[8];
+
+    // stopping: a jog step or move still waiting here must not run afterwards
+    if(cmd == CMD_FEED_HOLD || cmd == CMD_RESET || cmd == CMD_JOG_CANCEL) {
+        q_head = q_count = q_tries = 0;
+        q_await = false;
+        q_wait = millis();
+        link_stops++;
+    }
 
     snprintf(body, sizeof(body), "RT,%02X", cmd);
     link_send(body);
@@ -155,9 +164,14 @@ static void handle_status (const char *args)
     mc.online = true;
 }
 
+#define SETTINGS_RETRY_MS   2000    // list not complete and nothing more came for this long: ask again
+static uint32_t set_rx = 0;         // last line of the settings list, or its request
+
 // <id>|<group>|<editable>|<datatype>|<value>|<unit>|<min>|<max>|<name>|<format>
 static void parse_setting (char *args)
 {
+    set_rx = millis();
+
     char *f[10];
     int n = 0;
 
@@ -204,7 +218,15 @@ void link_settings (void)
 {
     setlist.count = 0;
     setlist.loading = true;
+    set_rx = millis();
     link_send("SL");
+}
+
+// the end of the list was lost (connection interrupted): from the start again
+static void settings_poll (uint32_t now)
+{
+    if(setlist.loading && mc.online && now - set_rx > SETTINGS_RETRY_MS)
+        link_settings();
 }
 
 void link_setting (uint16_t id)
@@ -213,6 +235,55 @@ void link_setting (uint16_t id)
 
     snprintf(body, sizeof(body), "SR,%u", id);
     link_send(body);
+}
+
+// The controller gives a preview up when the machine moves (PE,-1), and lines are lost with the connection:
+// asked for again once the machine has been idle for a moment. preview.loading stays set meanwhile.
+#define PV_IDLE_MS      1000
+#define PV_SILENT_MS    3000        // no line for this long after the first one: broken off
+#define PV_TRIES           3        // failures while idle (no such file, no card), then given up
+static bool pv_wait = false;        // waiting for the next try
+static uint8_t pv_tries = 0;
+static uint32_t pv_rx = 0;          // last line of the preview, 0 = none yet (reading a large file takes long)
+static uint32_t pv_idle = 0;        // idle since
+
+static void preview_request (void)
+{
+    char body[80];
+
+    pv_wait = false;
+    pv_rx = 0;
+    snprintf(body, sizeof(body), "PV,%s", preview.name);
+    link_send(body);
+}
+
+static void preview_failed (void)
+{
+    pv_rx = 0;
+    if(++pv_tries >= PV_TRIES) {
+        pv_wait = preview.loading = preview.valid = false;
+        preview.seq++;
+    } else {
+        pv_wait = true;
+        pv_idle = millis();
+    }
+}
+
+static void preview_poll (uint32_t now)
+{
+    if(!preview.loading)
+        return;
+
+    if(!mc.online || (pv_wait && mc.state != STATE_IDLE)) {
+        pv_wait = true;
+        pv_tries = 0;
+        pv_rx = 0;
+        pv_idle = now;
+    } else if(pv_wait) {
+        if(now - pv_idle >= PV_IDLE_MS)
+            preview_request();
+    } else if(pv_rx && (int32_t)(now - pv_rx) > PV_SILENT_MS)
+        preview_failed();
 }
 
 static void handle_line (char *line)
@@ -229,6 +300,9 @@ static void handle_line (char *line)
 
     if(strtoul(star + 1, NULL, 16) != sum)
         return;
+
+    if(line[0] == 'P' && line[1] != 'E')    // PB, PR, PH, PZ
+        pv_rx = millis() | 1;
 
     if(!strncmp(line, "DS,", 3))
         handle_status(line + 3);
@@ -317,9 +391,11 @@ static void handle_line (char *line)
         }
 #endif
     } else if(!strncmp(line, "PE,", 3)) {
-        if(preview.loading) {
-            char *p;
-            long result = strtol(line + 3, &p, 10);
+        char *p;
+        long result = strtol(line + 3, &p, 10);
+        if(preview.loading && result < 0)
+            preview_failed();
+        else if(preview.loading) {
             preview.est_secs = *p == ',' ? strtoul(p + 1, NULL, 10) : 0;    // older plugins send no estimate
             preview.valid = result > 0 && preview.w;
 #if PREVIEW_3D
@@ -363,21 +439,20 @@ static void handle_line (char *line)
 
 void link_preview (const char *name)
 {
-    char body[80];
-
     preview.valid = false;
     preview.w = preview.h = 0;
     preview.est_secs = 0;
 #if PREVIEW_3D
     preview.has_depth = false;
     preview.hw = preview.hh = 0;
+    preview.tool_d = 0.0f;      // not the tool of the file before: files without Z moves send no depth map
 #endif
     preview.seq++;
     strlcpy(preview.name, name, sizeof(preview.name));
-    if((preview.loading = *name)) {
-        snprintf(body, sizeof(body), "PV,%s", name);
-        link_send(body);
-    }
+    pv_wait = false;
+    pv_tries = 0;
+    if((preview.loading = *name))
+        preview_request();
 }
 
 void link_begin (void)
@@ -441,4 +516,6 @@ void link_poll (void)
     }
 
     queue_poll(now);
+    settings_poll(now);
+    preview_poll(now);
 }

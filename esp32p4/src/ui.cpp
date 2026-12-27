@@ -142,11 +142,13 @@ static lv_obj_t *zoom_canvas, *zoom_chip, *zoom_dot, *zoom_lbl, *ztool_h, *ztool
 static ui_btn_t *b_zback, *b_stop;
 static uint16_t *zoom_buf = NULL, *zoom_back = NULL;
 static map_view_t zoom_v;
-static bool stop_req = false, spindle_stop_sent = false;
+static bool stop_req = false;
+static uint32_t stop_at = 0;            // time of the STOP tap
 
 // move, probe, laser, sd
 static lv_obj_t *move_pos, *move_step_lbl;
 static ui_btn_t *b_step[N_VAL(step_val)];
+static ui_btn_t *b_probe;
 static lv_obj_t *probe_plate, *probe_feed, *probe_msg, *laser_pwr, *laser_time, *laser_msg;
 static lv_obj_t *sd_list, *sd_msg;
 
@@ -241,11 +243,15 @@ static void sd_del_mode_set (bool on);
 
 // state
 static bool job_mode = false, unlock_pending = false;
+static uint32_t job_run_ms = 0;         // time cutting, without holds
+static bool job_joined = false;         // the job ran already when the display came up or reconnected
+static int job_pct0 = 0;                // progress when it was first seen (0 for a job seen from its start)
 static uint32_t job_t0 = 0, job_secs = 0, last_map = 0, last_state = STATE_IDLE;
 static char msg[64] = "";
 
 static enum { P_Off, P_Start, P_Busy, P_Done } probe_seq = P_Off;
 static uint32_t probe_t0;
+static uint16_t probe_stops, probe_refused, probe_err;  // counters at the start, a change ends the sequence
 
 // ------------------------------------------------------------------------
 // Helpers
@@ -1438,7 +1444,7 @@ static void build_probe (lv_obj_t *s)
 {
     probe_plate = value_row(s, 84, "Plate (mm)", A_PlateDn, A_PlateUp);
     probe_feed = value_row(s, 200, "Feed (mm/min)", A_PFeedDn, A_PFeedUp);
-    btn(s, 12, 330, 440, 254, 22, LV_SYMBOL_DOWNLOAD, "Probe Z (hold)", COL_ORANGE1, COL_ORANGE2, A_None, A_Probe);
+    b_probe = btn(s, 12, 330, 440, 254, 22, LV_SYMBOL_DOWNLOAD, "Probe Z (hold)", COL_ORANGE1, COL_ORANGE2, A_None, A_Probe);
     probe_msg = msg_label(s, 480, 340, 520);
     lv_obj_set_style_text_font(probe_msg, &lv_font_montserrat_28, 0);
 }
@@ -2349,6 +2355,12 @@ static void jog (int axis, float dir)
 
 static void probe_start (void)
 {
+    if(probe_seq != P_Off)
+        return;
+    if(!mc.online || mc.state != STATE_IDLE) {
+        strcpy(msg, "Only while the machine is idle");
+        return;
+    }
     if(mc.flags & DL_FLAG_PROBE_ON) {
         strcpy(msg, "Probe already triggered!");
         return;
@@ -2374,6 +2386,9 @@ static void probe_start (void)
     }
     probe_seq = P_Start;
     probe_t0 = millis();
+    probe_stops = link_stops;
+    probe_refused = mc.refused_seq;
+    probe_err = mc.err_seq;
     strcpy(msg, "Probing...");
 }
 
@@ -2389,10 +2404,23 @@ static void probe_poll (void)
         return;
     }
 
+    // Hold/Stop, command not taken, connection lost or a job running: Z0 must not be set any more
+    // (the "last probe made contact" flag may still be the one of an earlier probe)
+    if(!mc.online || link_stops != probe_stops || mc.refused_seq != probe_refused || mc.err_seq != probe_err ||
+        (mc.flags & DL_FLAG_SD_JOB)) {
+        probe_seq = P_Off;
+        strcpy(msg, link_stops != probe_stops ? "Probe stopped, check Z0" : "Probe ended by an error, check Z0");
+        if(link_stops != probe_stops)       // the main screen is shown meanwhile
+            banner_show(msg, COL_ORANGE2, 4000);
+        return;
+    }
+
     switch(probe_seq) {
         case P_Start:
-            if(mc.state != STATE_IDLE)
-                probe_seq = P_Busy;
+            if(mc.state != STATE_IDLE) {
+                if(link_idle())             // accepted, this is the probe move
+                    probe_seq = P_Busy;
+            }
             else if(link_idle() && millis() - probe_t0 > 1500) {
                 probe_seq = P_Off;
                 strcpy(msg, "Probe command rejected");
@@ -2659,7 +2687,7 @@ static void action_run (int action, int arg)
             else {
                 link_rt(CMD_FEED_HOLD);
                 stop_req = true;
-                spindle_stop_sent = false;
+                stop_at = millis();
             }
             break;
         case A_ScrMove:     move_from_main = false; screen_show(S_Move); break;
@@ -3066,14 +3094,17 @@ static void update_main (void)
             if(due && lv_obj_get_style_width(prog_fill, 0) != w)
                 lv_obj_set_width(prog_fill, w);
             uint32_t est = est_secs(mc.job);
-            if((mc.pct >= 20 && job_secs >= 10) || (est && job_secs >= 2)) {
+            // real speed: progress since the job was first seen in the time without holds
+            uint32_t run = job_run_ms / 1000;
+            int done = mc.pct - max(job_pct0, 0);
+            if((done >= 20 && run >= 10) || (est && job_secs >= 2)) {
                 // elapsed of the estimated total, and when it ends (or the time left without a clock).
                 // With the estimate of the controller: up to 5 % its time left, from 5 to 20 % moving over to
                 // the time left from the real speed, which alone counts from 20 %.
-                uint32_t left = mc.pct >= 20 ? (uint32_t)((uint64_t)job_secs * (1000 - mc.pct) / mc.pct) : 0;
+                uint32_t left = done >= 20 ? (uint32_t)((uint64_t)run * (1000 - mc.pct) / done) : 0;
                 if(est) {
                     uint32_t left_est = (uint32_t)((uint64_t)est * (1000 - mc.pct) / 1000);
-                    float w = mc.pct <= 50 ? 0.0f : (mc.pct >= 200 ? 1.0f : (mc.pct - 50) / 150.0f);
+                    float w = done <= 50 ? 0.0f : (done >= 200 ? 1.0f : (done - 50) / 150.0f);
                     left = (uint32_t)(left_est * (1.0f - w) + left * w);
                 }
                 char el[12], tot[12], end[16];
@@ -3088,10 +3119,17 @@ static void update_main (void)
                     duration(l, sizeof(l), left, h);
                     snprintf(end, sizeof(end), "%s left", l);
                 }
-                snprintf(buf, sizeof(buf), "%d %%    %s of %s    %s", mc.pct / 10, el, tot, end);
-            } else
+                if(job_joined)      // its start is not known
+                    snprintf(buf, sizeof(buf), "%d %%    %s", mc.pct / 10, end);
+                else
+                    snprintf(buf, sizeof(buf), "%d %%    %s of %s    %s", mc.pct / 10, el, tot, end);
+            } else if(job_joined)
+                snprintf(buf, sizeof(buf), "%d %%", mc.pct / 10);
+            else
                 snprintf(buf, sizeof(buf), "%d %%    %lu:%02lu elapsed", mc.pct / 10, job_secs / 60, job_secs % 60);
-        } else
+        } else if(job_joined)
+            strcpy(buf, "Job running");
+        else
             snprintf(buf, sizeof(buf), "Job    %lu:%02lu elapsed", job_secs / 60, job_secs % 60);
         if(due)
             set_text(lbl_pct, buf);
@@ -3182,21 +3220,27 @@ static void update_main (void)
     btn_enable(b_corner, pv && !p3 && !job_mode && idle);
 }
 
+// after the STOP tap in the zoom view the hold comes to an end, then the laser/spindle is switched off;
+// on every screen, the zoom view may be left meanwhile
+static void stop_poll (void)
+{
+    if(!stop_req)
+        return;
+
+    if(mc.state & STATE_HOLD) {
+        if(mc.flags & DL_FLAG_HOLD_DONE) {
+            if(mc.flags & DL_FLAG_SPINDLE_ON)
+                link_rt(CMD_OVR_SPIN_STOP);
+            stop_req = false;
+        }
+    } else if(millis() - stop_at > 2000)    // the next status lines may still be from before the hold
+        stop_req = false;
+}
+
 static void update_zoom (void)
 {
     char buf[64];
     bool hold_done = (mc.state & STATE_HOLD) && (mc.flags & DL_FLAG_HOLD_DONE);
-
-    // after the STOP tap the hold comes to an end, then the laser/spindle is switched off
-    if(stop_req && hold_done) {
-        if((mc.flags & DL_FLAG_SPINDLE_ON) && !spindle_stop_sent) {
-            link_rt(CMD_OVR_SPIN_STOP);
-            spindle_stop_sent = true;
-        }
-        stop_req = false;
-    }
-    if(!(mc.state & STATE_HOLD))
-        stop_req = false;
 
     if(hold_done) {
         btn_set(b_stop, LV_SYMBOL_CLOSE, "ABORT", COL_RED1, COL_RED2, A_ZoomStop);
@@ -3206,7 +3250,9 @@ static void update_zoom (void)
     } else {
         btn_set(b_stop, LV_SYMBOL_STOP, "STOP", COL_RED1, COL_RED2, A_ZoomStop);
         border_color(b_stop->obj, C(0xFFC8C8));
-        if(mc.pct >= 0)
+        if(mc.pct >= 0 && job_joined)
+            snprintf(buf, sizeof(buf), "%d %%", mc.pct / 10);
+        else if(mc.pct >= 0)
             snprintf(buf, sizeof(buf), "%d %%  -  %lu:%02lu", mc.pct / 10, job_secs / 60, job_secs % 60);
         else
             snprintf(buf, sizeof(buf), "X %.1f  Y %.1f", mc.wpos[0], mc.wpos[1]);
@@ -3302,6 +3348,7 @@ static void update_screen (void)
             snprintf(buf, sizeof(buf), "%u", probe_feed_val[cfg.probe_feed]);
             set_text(probe_feed, buf);
             set_text(probe_msg, msg);
+            btn_enable(b_probe, idle && probe_seq == P_Off);
             break;
 
         case S_Laser:
@@ -3529,10 +3576,28 @@ void ui_update (void)
         beep(2, 150, 120);
     was_alarm = alarm;
 
-    if(job && !job_mode)
-        job_t0 = millis();
-    if(job)
-        job_secs = (millis() - job_t0) / 1000;
+    // idle_seen: the machine was idle on this connection, so a job now has just started
+    static bool idle_seen = false;
+    static uint32_t run_last = 0;
+    uint32_t run_now = millis();
+    if(job && !job_mode) {
+        job_t0 = run_now;
+        job_run_ms = 0;
+        job_joined = !idle_seen;
+        job_pct0 = job_joined ? mc.pct : 0;
+    }
+    if(job) {
+        job_secs = (run_now - job_t0) / 1000;
+        if(job_pct0 < 0 && mc.pct >= 0)
+            job_pct0 = mc.pct;
+        if(job_mode && !(mc.state & (STATE_HOLD | STATE_TOOL_CHANGE)))
+            job_run_ms += run_now - run_last;
+    }
+    run_last = run_now;
+    if(!mc.online)
+        idle_seen = false;
+    else if(mc.state == STATE_IDLE)
+        idle_seen = true;
     job_mode = job;
 
     // forced unlock: the reset has cleared the homing lock, now unlock
@@ -3582,6 +3647,7 @@ void ui_update (void)
     }
 
     map_record();
+    stop_poll();
     probe_poll();
     save_poll();
     jog_step_poll();

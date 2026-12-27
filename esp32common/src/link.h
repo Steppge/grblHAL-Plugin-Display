@@ -190,7 +190,8 @@ void link_preview (const char *name);   // request the preview of an SD file, ""
 void link_begin (void);
 void link_use (Stream *s);          // transport of the link: a USB channel, NULL = the UART (default)
 void link_poll (void);
-void link_rt (uint8_t cmd);
+void link_rt (uint8_t cmd);         // feed hold, reset and jog cancel also drop the command lines still waiting
+extern uint16_t link_stops;         // counts these three
 bool link_cmd (const char *line);   // queued, sent again until the controller has accepted it
 bool link_idle (void);              // all queued command lines have been accepted
 int link_free (void);               // command lines link_cmd() takes now, 0 without a connection
