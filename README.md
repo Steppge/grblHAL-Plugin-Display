@@ -195,7 +195,7 @@ The images come from the display itself: the console command `shot` sends the sc
 | ESP32-S3-DevKitC-1 N16R8 | the bridge at the controller (USB host and WiFi access point) |
 | optional: EC11 rotary encoder | feed override |
 | optional: battery board (e.g. IP5306 power bank board) + 18650 cells | cordless use over WiFi |
-| optional: D1 Mini ESP32 with the [gamepad receiver](https://github.com/Steppge/grblHAL-Plugin-Gamepad) | PS4 controller for jogging |
+| optional: D1 Mini ESP32 with the [gamepad receiver](https://github.com/Steppge/grblHAL-Plugin-Gamepad) | PS4 controller for jogging, wired to the controller board (see [docs/FLASHING.md](docs/FLASHING.md#4-gamepad-receiver-d1-mini-esp32)) |
 
 Only for **ESP32-P4 chip revision v1.x** (the boards sold so far): the PlatformIO board `esp32-p4-evboard` uses
 the framework libraries for revisions below 3.0.
@@ -204,14 +204,14 @@ the framework libraries for revisions below 3.0.
 
 ```
 P4 display ==USB cable or WiFi==> ESP32-S3 bridge -UART-> grblHAL board (display link)
-                                                   -UART-> grblHAL board (gamepad, optional)
+                          PS4 controller -BT-> D1 Mini -UART-> grblHAL board (gamepad, optional)
 ```
 
 The display's USB-C socket "USB 2.0" goes to the "USB" socket of the bridge. Without the cable the display
 connects to a hidden WiFi network of the bridge; the network name and password are passed over the cable on
 every plug-in, nobody types them. Bridge firmware and wiring:
 [Steppge/grblHAL-Octopus-Bridge](https://github.com/Steppge/grblHAL-Octopus-Bridge) (ESP-IDF).
-In `my_machine.h`: `DISPLAY_LINK_BAUD 921600` and, with the gamepad, `GAMEPAD_BAUD 230400`.
+In `my_machine.h`: `DISPLAY_LINK_BAUD 921600` and, with the gamepad, `GAMEPAD_STREAM 2` and `GAMEPAD_BAUD 230400`.
 
 ### Settings: `esp32p4/src/display_config.h`
 
@@ -223,7 +223,6 @@ which is read first and ignored by git, so they survive an update.
 | `CLOCK` | 1 | time in the status bar and on the dimmed screen, job end as a time of day (NTP over the home network) |
 | `ENCODER` | 1 | EC11 encoder on J7 (GPIO50 A, GPIO51 B, GPIO5 push button): feed override, hold 1.5 s = 100 %, short push = touch lock (Hold/Stop still work) |
 | `BATTERY` | 1 | battery voltage on J7 GPIO53 (1 MOhm / 1 MOhm divider): symbol, percent, run time |
-| `GAMEPAD` | 1 | gamepad receiver on J7 (GPIO2 TX, GPIO3 RX), passed through to the controller |
 
 Unused parts can stay enabled, but a switched off part also frees its pins and hides its symbols.
 

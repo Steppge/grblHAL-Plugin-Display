@@ -1,21 +1,27 @@
 # Flashing all firmwares
 
 The CrowPanel 9" ESP32-P4 setup has four programmable devices. Each one is flashed **once over its own USB
-cable**, after that all updates go over the SD cards, without opening anything.
+cable**; after that Octopus, bridge and display are updated over the SD cards (or WiFi), the gamepad
+receiver over its USB.
 
 ```
-                        USB cable or WiFi                    UART 921600 (display link)
-PS4 controller ─BT─ D1 Mini ─UART─ P4 display ═══════════ Octopus-Bridge ───────────────────────── BTT Octopus Pro
-                  (receiver)     (CrowPanel 9")            (ESP32-S3)     ───────────────────────── (grblHAL)
-                                                                         UART 230400 (gamepad)
+              USB cable or WiFi                    UART 921600 (display link)
+P4 display ═══════════════════════ Octopus-Bridge ───────────────────────── BTT Octopus Pro
+(CrowPanel 9")                     (ESP32-S3)                                (grblHAL)
+                                                                                 │ UART 230400 (USART3)
+                                                     PS4 controller ─BT─ D1 Mini (gamepad receiver)
 ```
+
+The gamepad receiver is wired to the Octopus, not to the display: the controller works with the display
+switched off, and the display firmware knows nothing about the receiver. Its state, pairing and the button
+assignment still come over the display link.
 
 | Device | Firmware (repository) | USB chip on its "UART" socket | First flash | Updates later |
 |---|---|---|---|---|
 | BTT Octopus Pro | grblHAL ([grblHAL-OctopusPro-CNC-Laser](https://github.com/Steppge/grblHAL-OctopusPro-CNC-Laser)), with the display link and gamepad plugins | STM32 USB (virtual COM) | `firmware.bin` on its SD card | `upload_firmware.py --reboot` |
 | Octopus-Bridge, ESP32-S3-DevKitC-1 N16R8 | [grblHAL-Octopus-Bridge](https://github.com/Steppge/grblHAL-Octopus-Bridge) | CH343 | USB, PlatformIO | `upload_firmware.py --bridge` (over the Octopus SD card) |
 | CrowPanel Advanced 9" ESP32-P4 | `esp32p4/` of this repository | CH340 | USB, PlatformIO | `firmware.bin` on the display SD card, or over WiFi |
-| D1 Mini ESP32 (gamepad receiver) | `esp32/` of [grblHAL-Plugin-Gamepad](https://github.com/Steppge/grblHAL-Plugin-Gamepad) | CH9102F | USB, PlatformIO (Bluepad32 template) | `gamepad.bin` on the display SD card |
+| D1 Mini ESP32 (gamepad receiver) | `esp32/` of [grblHAL-Plugin-Gamepad](https://github.com/Steppge/grblHAL-Plugin-Gamepad) | CH9102F | USB, PlatformIO (Bluepad32 template) | over its USB |
 
 What you need: VS Code with PlatformIO, Python 3 with `pyserial` (`pip install pyserial`), a microSD card for
 the Octopus (it has one anyway) and one for the display. Clone every repository **with submodules**
@@ -105,7 +111,19 @@ Only for **ESP32-P4 chip revision v1.x** (the boards sold so far).
 
 ## 4. Gamepad receiver (D1 Mini ESP32)
 
-The receiver sits in the display housing on J7 (GPIO2/3), see the [gamepad receiver README](https://github.com/Steppge/grblHAL-Plugin-Gamepad/tree/main/esp32).
+The receiver sits at the Octopus on the WIFI socket U10 (USART3, `GAMEPAD_STREAM 2` in `my_machine.h`),
+see the [gamepad receiver README](https://github.com/Steppge/grblHAL-Plugin-Gamepad/tree/main/esp32).
+
+| D1 Mini ESP32 | Octopus Pro |
+|---|---|
+| IO17 | PD8, WIFI socket U10 |
+| IO16 | PD9, WIFI socket U10 |
+| 5V | 5V, EXP1 (J39) |
+| GND | GND, EXP1 (J39) |
+
+This is the wiring that works on the author's machine; the sketch names IO17 TX and IO16 RX, so if nothing
+arrives (gamepad plugin in `$I`: "no ESP32"), swap the two signal wires. Both sides use 230400 baud
+(`UART_BAUD` in the sketch, `GAMEPAD_BAUD` in `my_machine.h`).
 
 1. **Build:** Bluepad32 is built from its official template, only `sketch.cpp` and `partitions_ota.csv` come
    from the gamepad repository. The steps (template, platform version, partition table, rollback) are in the
@@ -115,17 +133,12 @@ The receiver sits in the display housing on J7 (GPIO2/3), see the [gamepad recei
    ```
    pio run -e esp32dev -t upload --upload-port COM10
    ```
-   Disconnect its 5 V wire from the display meanwhile, or leave the display switched off. The console
-   (115200) shows `esp32_gamepad 1.6 ready, n allowed controller(s)`.
+   Disconnect its 5 V wire from the Octopus meanwhile, or leave the machine switched off. The console
+   (115200) shows `esp32_gamepad <version> ready, n allowed controller(s)`.
    If Windows says "a device attached to the system is not functioning", unplug and plug the cable again.
 3. **Pairing** a controller: on the display Settings - Gamepad - Pair controller, then on the PS4 controller
    hold Share + PS until the light bar flashes.
-4. **Updates** without opening the housing: copy `.pio/build/esp32dev/firmware.bin` of the template as
-   **`gamepad.bin`** to the display's SD card and switch the display off and on. It sends the file to the
-   receiver while it starts (about 15 s, progress on the screen) and renames it to `gamepad.done` or
-   `gamepad.bad`. The update over the card needs sketch 1.6 or newer on the receiver (1.4 and 1.5 answer,
-   but give up at the first block): flash an older one once over USB. With `gamepad.bad` the display console
-   (CH340, 921600) shows the reason the receiver gave (`FD,0,<why>`).
+4. **Updates** go over the receiver's own USB, as the first flash.
 
 ---
 
@@ -136,7 +149,7 @@ The receiver sits in the display housing on J7 (GPIO2/3), see the [gamepad recei
 | Octopus | `python tools/upload_firmware.py --reboot` | `firmware.bin` on the Octopus card, switch on |
 | Bridge | `python tools/upload_firmware.py --bridge` | (the script uses the Octopus card) |
 | P4 display | WiFi: Settings - Display firmware | `firmware.bin` on the display card, switch off/on |
-| Gamepad receiver | - | `gamepad.bin` on the display card, switch off/on |
+| Gamepad receiver | `pio run -e esp32dev -t upload` over its USB | - |
 
 All ESP32 updates check the image before they use it, and the new firmware has to come up once: if it does
 not, the device starts the previous one again at the next start (app rollback).
@@ -146,6 +159,3 @@ not, the device starts the previous one again at the next start (app rollback).
 - **ESP32-S3 + MKS TS35 instead of the P4:** no bridge, the S3 sits on the Octopus UART directly. First
   flash over USB (`esp32s3/`, environment `display`), updates over WiFi (environment `ota` or the upload
   page), see the main [README](../README.md#firmware-updates-over-wifi).
-- **Gamepad receiver directly on the Octopus** (without the P4): flash it over USB only, there is no update
-  path through the display. Set `UART_BAUD` in the sketch and `GAMEPAD_BAUD` to at most 460800
-  (see the gamepad README "Baud rate").
