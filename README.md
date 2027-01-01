@@ -175,6 +175,24 @@ Supply: 5 V from the controller board (e.g. EXP1 5V/GND of the Octopus) to 5Vin 
 The same functions on a 9" screen with more room: larger map, X/Y/Z, job line with elapsed time and job end,
 settings and SD card lists, firmware update from the display.
 
+- **Status bar**: machine state, clock, battery with run time, link symbol (USB, WiFi or a red X), home WiFi
+  symbol, Bluetooth symbol while a controller is connected (blue, red with its buttons enabled).
+- **Main screen**: map card with the G-code preview (2D or 3D, corner selection with GO), X/Y/Z card with tool,
+  stock and path ranges, and the Laser/CNC mode button (orange while it does not match the loaded file, Start
+  is locked then). Idle: jog cross with the step shared with the controller. Job: feed and power/spindle
+  overrides and the job line.
+- **Button row** (8 buttons): Home (hold), Unlock / Reset / Hold 3s, X0 (hold), Y0 (hold), Z0 (hold), SD card,
+  Hold / Stop (hold), Start (hold) / Resume.
+- **Job line**: percent, elapsed of the estimated total, job end as a time of day (time left without a clock),
+  updated once a second. The controller estimates the job time while it makes the preview; up to 5 % the
+  display shows that estimate, between 5 and 20 % it moves over to the measured speed, which alone counts
+  from 20 %. The estimate is also shown before the start, as "approx. m:ss" next to the file name.
+- **SD card**: file list (the list keeps its position when a file is tapped), the estimated job time under the
+  selected name, Load, and a delete mode for several files at once with a confirmation.
+- **Menu**: Move, Probe Z, Laser, SD card, Settings (display options such as "Dim display (no job running)",
+  gamepad pairing and button assignment, the grblHAL setting groups), WiFi.
+- **Zoom**: the map full screen with back and STOP (first tap feed hold, then hold to abort).
+
 | | |
 |---|---|
 | ![Main screen with the G-code preview](docs/p4_main.png) | ![A job running: live trace, overrides, job end](docs/p4_job.png) |
