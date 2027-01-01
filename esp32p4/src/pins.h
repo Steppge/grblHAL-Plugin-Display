@@ -19,12 +19,10 @@
 #define PIN_AMP_EN      30
 
 // Link to the controller: over USB-C "USB 2.0" (J16) to the Octopus-Bridge (ESP32-S3 at the controller),
-// two CDC channels: 0 = display link, 1 = gamepad (passed through to the D1 Mini below), see usb_link.cpp,
-// or over the machine network of the bridge. There is no cable link on J7 any more.
+// one CDC channel for the display link, see usb_link.cpp, or over the machine network of the bridge. There is no cable link on J7 any more.
 #define LINK_USB        1
 
-// Rotary encoder, battery voltage and gamepad receiver on J7: see display_config.h
-// (J2 "UART1" would fit the gamepad receiver as well, but its RX pad is torn off on this board)
+// Rotary encoder and battery voltage on J7: see display_config.h
 #include "display_config.h"
 
 // ESP32-C6 WiFi co-processor (ESP-Hosted over SDIO); its enable (reset) is IO32 (schematic V1.2),

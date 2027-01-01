@@ -1,6 +1,6 @@
 // grblHAL touch display: Elecrow CrowPanel Advanced 9" ESP32-P4 (1024x600, EK79007 + GT911).
 // CNC firmware in app slot app0 (the Big-Deck firmware may be in app1, app_slots.h).
-// Talks to the controller over USB to the Octopus-Bridge (usb_link.cpp, the gamepad receiver passed through)
+// Talks to the controller over USB to the Octopus-Bridge (usb_link.cpp)
 // or its machine network; shared code in ../esp32common: link, WiFi with OTA and web interface.
 // Firmware updates also from the microSD card at start (sd_update.cpp).
 
@@ -41,7 +41,7 @@ static void ota_progress (unsigned pct)
 
 void setup (void)
 {
-    Serial.setRxBufferSize(16384);  // gpupdate: blocks of the receiver firmware
+    Serial.setRxBufferSize(16384);
     Serial.begin(CONSOLE_BAUD);     // display_config.h
     // the receive interrupt by default only comes at 120 of the 128 FIFO bytes: 8 bytes = 87 us at 921600 baud,
     // too little room against other interrupts. 32 leaves 1 ms.

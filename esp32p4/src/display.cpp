@@ -105,7 +105,7 @@ void trace (const char *fmt, ...)
 static const char *const step_names[3][12] = {
     { "-", "link_poll", "console/knob/idle", "display_poll", "battery_poll", "wifi_poll", "wifi_time_poll", "usb/wifi machine",
       "ui_update", "lv_timer_handler", "delay" },
-    { "-", "net_update", "link rx", "link tx", "gamepad PW", "gamepad to D1", "gamepad udp", "D1 read", "delay" },
+    { "-", "net_update", "link rx", "link tx", "delay" },
     { "-", "flush start", "flush queued", "flush done" },
 };
 

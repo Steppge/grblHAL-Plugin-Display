@@ -76,24 +76,6 @@
 #define BATT_DIV        2.0f    // divider ratio, 1 MOhm / 1 MOhm; fine tuning with the console command "batt <volts>"
 #endif
 
-// ---------------------------------------------------------------- gamepad receiver
-
-// D1 Mini ESP32 with the gamepad firmware in the display housing, passed through to the controller:
-//   J7 pin 9 GPIO2 TX -> D1 IO16 (RX)    J7 pin 11 GPIO3 RX <- D1 IO17 (TX)    J7 pin 1 3.3 V, pin 7 GND
-// 0 = no gamepad receiver at the display.
-#ifndef GAMEPAD
-#define GAMEPAD 1
-#endif
-#ifndef PIN_GAMEPAD_TX
-#define PIN_GAMEPAD_TX  2
-#endif
-#ifndef PIN_GAMEPAD_RX
-#define PIN_GAMEPAD_RX  3
-#endif
-#ifndef GAMEPAD_BAUD
-#define GAMEPAD_BAUD    460800  // as UART_BAUD of the gamepad receiver (D1 Mini, sketch 1.7 or newer)
-#endif
-
 // ---------------------------------------------------------------- map, clock, battery run time
 
 // Directions of the map seen from the front of the machine: MAP_X_LEFT 1 = +X points to the left,
@@ -128,7 +110,7 @@
 #define WIFI_TX_QDBM    76
 #endif
 
-// Console UART (USB-C "UART", CH340). tools/shot.py and tools/gp_update.py (CONSOLE_BAUD) must use the
+// Console UART (USB-C "UART", CH340). tools/shot.py (CONSOLE_BAUD) must use the
 // same speed.
 #ifndef CONSOLE_BAUD
 #define CONSOLE_BAUD    921600

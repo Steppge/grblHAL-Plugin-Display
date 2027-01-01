@@ -47,8 +47,7 @@ static void shot (void)
 // Settings over the serial console (lower case lines):
 //   ssid <network>, pass <password>, ota <password>, name <name>, web 0|1|2, wifi on|off, batt [volts], status,
 //   app [switch] (the two app slots, app_slots.h), shot (screen image, see tools/shot.py),
-//   resync (restarts the video output when the picture is shifted sideways),
-//   gpupdate <size> <crc32> (gamepad receiver firmware, see tools/gp_update.py)
+//   resync (restarts the video output when the picture is shifted sideways)
 static void command (char *line)
 {
     {
@@ -101,17 +100,6 @@ static void command (char *line)
             trace_report();
             return;
         }
-        else if(!strcmp(line, "gplog")) {
-            gp_log = !strcmp(arg, "on");
-            Serial.printf("gamepad log %s\n", gp_log ? "on" : "off");
-            return;
-        }
-        else if(!strcmp(line, "gpupdate")) {
-            disableLoopWDT();       // some minutes
-            gp_update_console(arg);
-            enableLoopWDT();
-            return;
-        }
         else if(!strcmp(line, "resync")) {
             uint32_t t = millis();
             bool ok = display_resync();
@@ -119,7 +107,7 @@ static void command (char *line)
             return;
         }
         else if(strcmp(line, "status")) {
-            Serial.println("commands: ssid <network>, pass <password>, ota <password>, name <name>, web 0|1|2, wifi on|off, batt [volts], battlog on|off|dump, app [switch], scan, shot, resync, trace, gplog on|off, gpupdate, status");
+            Serial.println("commands: ssid <network>, pass <password>, ota <password>, name <name>, web 0|1|2, wifi on|off, batt [volts], battlog on|off|dump, app [switch], scan, shot, resync, trace, status");
             return;
         }
 
