@@ -196,7 +196,7 @@ settings and SD card lists, firmware update from the display.
 | | |
 |---|---|
 | ![Main screen with the G-code preview](docs/p4_main.png) | ![A job running: live trace, overrides, job end](docs/p4_job.png) |
-| Main screen, G-code preview of the loaded file | Job running: live trace, feed/power overrides, elapsed time and job end |
+| Main screen: G-code preview with the estimated job time, button row with X0 and Y0 | Job running: live trace, feed/power overrides, elapsed time and job end |
 | ![Map full screen with STOP](docs/p4_zoom.png) | ![Menu](docs/p4_menu.png) |
 | Map full screen with STOP | Menu |
 | ![Settings](docs/p4_settings.png) | |
